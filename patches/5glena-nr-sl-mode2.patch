@@ -1,0 +1,1976 @@
+diff --git a/model/nr-phy-mac-common.h b/model/nr-phy-mac-common.h
+index 7cb490e..3d5c754 100644
+--- a/model/nr-phy-mac-common.h
++++ b/model/nr-phy-mac-common.h
+@@ -573,6 +573,7 @@ struct UlHarqInfo : public HarqInfo
+  */
+ struct SlHarqInfo : public HarqInfo
+ {
++    uint64_t m_birsrTxSlot{std::numeric_limits<uint64_t>::max()}; //!< RX-associated physical attempt
+     uint16_t m_txRnti{55};     //!< Transmitter RNTI
+     uint16_t m_dstL2Id{65535}; //!< DST L2 ID
+ 
+diff --git a/model/nr-phy.cc b/model/nr-phy.cc
+index 4f5adb7..ea2185c 100644
+--- a/model/nr-phy.cc
++++ b/model/nr-phy.cc
+@@ -985,6 +985,10 @@ void
+ NrPhy::DoSetNrSlVarTtiAllocInfo(const SfnSf& sfn, const NrSlVarTtiAllocInfo& varTtiInfo)
+ {
+     NS_LOG_FUNCTION(this);
++    NS_ABORT_MSG_UNLESS(varTtiInfo.symLength && varTtiInfo.rbLength &&
++                        varTtiInfo.symStart + varTtiInfo.symLength <= GetSymbolsPerSlot() &&
++                        varTtiInfo.rbStart + varTtiInfo.rbLength <= GetRbNum(),
++                        "SL VarTTI outside transmitter capability");
+     // only one allocInfo should exist, which would be the slot allocation
+     // info for the current slot.
+     if (m_nrSlAllocInfoQueue.empty())
+@@ -1005,7 +1009,13 @@ NrPhy::DoSetNrSlVarTtiAllocInfo(const SfnSf& sfn, const NrSlVarTtiAllocInfo& var
+         NS_ASSERT_MSG(it->sfn == sfn,
+                       "Allocation queue must contain the allocation info of the same slot");
+         // each Var TTI in slvarTtiInfoList list must differ in their symbol start
+-        bool insertStatus [[maybe_unused]] = it->slvarTtiInfoList.emplace(varTtiInfo).second;
++        for (const auto& old : it->slvarTtiInfoList)
++            NS_ABORT_MSG_IF(std::max(old.symStart, varTtiInfo.symStart) <
++                            std::min(old.symStart + old.symLength,
++                                     varTtiInfo.symStart + varTtiInfo.symLength),
++                            "Overlapping SL VarTTIs on one transmitter");
++        NS_ABORT_MSG_UNLESS(it->slvarTtiInfoList.emplace(varTtiInfo).second,
++                            "Duplicate SL VarTTI");
+     }
+ }
+ 
+diff --git a/model/nr-sl-phy-mac-common.h b/model/nr-sl-phy-mac-common.h
+index cb07ff0..0e16e14 100644
+--- a/model/nr-sl-phy-mac-common.h
++++ b/model/nr-sl-phy-mac-common.h
+@@ -271,6 +271,7 @@ struct SlResourceInfo
+  */
+ struct SlGrantResource
+ {
++    uint64_t birsrReservationId{0}; //!< UE-local reservation lifecycle key (not transmitted)
+     SfnSf sfn{};                                            //!< The SfnSf
+     uint32_t dstL2Id{std::numeric_limits<uint32_t>::max()}; //!< The destination Layer 2 Id
+ 
+diff --git a/model/nr-sl-ue-mac-harq.cc b/model/nr-sl-ue-mac-harq.cc
+index 7990a09..d1a374f 100644
+--- a/model/nr-sl-ue-mac-harq.cc
++++ b/model/nr-sl-ue-mac-harq.cc
+@@ -25,6 +25,10 @@ NrSlUeMacHarq::GetTypeId(void)
+             .SetParent<Object>()
+             .AddConstructor<NrSlUeMacHarq>()
+             .SetGroupName("nr")
++            .AddTraceSource("BirSrFlush",
++                            "Actual TB buffer release (before clearing)",
++                            MakeTraceSourceAccessor(&NrSlUeMacHarq::m_birsrFlush),
++                            "ns3::BirSrHarqFlushCallback")
+             .AddTraceSource("RxHarqFeedback",
+                             "Receive HARQ feedback trace",
+                             MakeTraceSourceAccessor(&NrSlUeMacHarq::m_rxHarqFeedback),
+@@ -175,6 +179,51 @@ NrSlUeMacHarq::IsHarqIdAvailable(uint8_t harqId) const
+     return !(m_pktBuffer.at(harqId).allocated);
+ }
+ 
++bool
++NrSlUeMacHarq::OwnsSlHarq(uint32_t dst, uint8_t id) const
++{
++    return id < m_pktBuffer.size() && m_pktBuffer.at(id).allocated &&
++           m_pktBuffer.at(id).dstL2Id == dst;
++}
++
++void
++NrSlUeMacHarq::BeginSlTb(uint32_t dst, uint8_t id)
++{
++    NS_ABORT_MSG_UNLESS(OwnsSlHarq(dst, id), "New TB has no live HARQ owner");
++    FlushHarqBuffer(id);
++    m_pktBuffer.at(id).birsrSentSlots.clear();
++}
++
++void
++NrSlUeMacHarq::EndSlSeries(uint32_t dst, uint8_t id)
++{
++    NS_ABORT_MSG_UNLESS(OwnsSlHarq(dst, id), "Final SPS TB has no owner");
++    auto& process = m_pktBuffer.at(id);
++    if (process.multiplePdu)
++    {
++        NS_ABORT_MSG_UNLESS(m_numProcessesMultiplePdu, "SPS process counter underflow");
++        --m_numProcessesMultiplePdu;
++        process.multiplePdu = false; // final TB has dynamic-style ACK/timeout release
++    }
++}
++
++void
++NrSlUeMacHarq::NotePsschTransmission(uint32_t dst, uint8_t id, uint64_t slot)
++{
++    NS_ABORT_MSG_UNLESS(OwnsSlHarq(dst, id), "TX has no live HARQ owner");
++    NS_ABORT_MSG_UNLESS(m_pktBuffer.at(id).birsrSentSlots.insert(slot).second,
++                        "Duplicate physical SL attempt");
++}
++
++bool
++NrSlUeMacHarq::AcceptsSlFeedback(const SlHarqInfo& feedback) const
++{
++    const auto id = feedback.m_harqProcessId;
++    return OwnsSlHarq(feedback.m_dstL2Id, id) &&
++           m_pktBuffer.at(id).pktBurst->GetNPackets() &&
++           m_pktBuffer.at(id).birsrSentSlots.count(feedback.m_birsrTxSlot);
++}
++
+ void
+ NrSlUeMacHarq::AddPacket(uint32_t dstL2Id, uint8_t lcId, uint8_t harqId, Ptr<Packet> pkt)
+ {
+@@ -186,13 +235,6 @@ NrSlUeMacHarq::AddPacket(uint32_t dstL2Id, uint8_t lcId, uint8_t harqId, Ptr<Pac
+                                    << "; instead belongs to: " << m_pktBuffer.at(harqId).dstL2Id);
+     NS_ASSERT_MSG(m_pktBuffer.at(harqId).pktBurst != nullptr,
+                   " Packet burst not initialized for HARQ id " << +harqId);
+-    if (m_pktBuffer.at(harqId).multiplePdu && m_pktBuffer.at(harqId).pktBurst->GetNPackets())
+-    {
+-        // If there is an SPS grant and no HARQ feedback, there is no way
+-        // to clear out the previous TB, so flush it here.
+-        NS_LOG_INFO("Flushing buffer for for dstL2Id " << dstL2Id << " LC ID " << +lcId
+-                                                       << " HARQ ID " << +harqId);
+-    }
+     NS_LOG_INFO("Adding packet for dstL2Id " << dstL2Id << " LC ID " << +lcId << " HARQ ID "
+                                              << +harqId);
+     m_pktBuffer.at(harqId).lcidList.insert(lcId);
+@@ -211,20 +253,11 @@ NrSlUeMacHarq::RecvHarqFeedback(SlHarqInfo harqInfo)
+ {
+     NS_LOG_FUNCTION(this << harqInfo.m_dstL2Id << +harqInfo.m_harqProcessId
+                          << harqInfo.IsReceivedOk());
+-    m_rxHarqFeedback(harqInfo);
+-    if (IsHarqIdAvailable(harqInfo.m_harqProcessId))
++    if (!AcceptsSlFeedback(harqInfo))
+     {
+-        NS_LOG_DEBUG("Feedback (possibly stale) received for unused HARQ ID "
+-                     << +harqInfo.m_harqProcessId);
+-        return;
+-    }
+-    if (harqInfo.IsReceivedOk() &&
+-        (m_pktBuffer.at(harqInfo.m_harqProcessId).dstL2Id != harqInfo.m_dstL2Id))
+-    {
+-        NS_LOG_DEBUG("Feedback (possibly stale) received for different dstL2Id "
+-                     << harqInfo.m_dstL2Id << " on HARQ ID " << +harqInfo.m_harqProcessId);
+         return;
+     }
++    m_rxHarqFeedback(harqInfo);
+     // If transmission is ACKed, and it is a dynamic grant, free both the
+     // packet buffer and the HARQ ID.  If transmission is ACKed and it is an
+     // SPS grant, do not free the HARQ ID but mark the buffer as not allocated.
+@@ -261,9 +294,14 @@ NrSlUeMacHarq::FlushHarqBuffer(uint8_t harqId)
+ {
+     NS_LOG_FUNCTION(this << harqId);
+     NS_LOG_INFO("Flush packet buffer for HARQ ID " << +harqId);
++    if (m_pktBuffer.at(harqId).pktBurst && m_pktBuffer.at(harqId).pktBurst->GetNPackets())
++    {
++        m_birsrFlush(harqId, m_pktBuffer.at(harqId).pktBurst);
++    }
+     Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+     m_pktBuffer.at(harqId).pktBurst = pb;
+     m_pktBuffer.at(harqId).lcidList.clear();
++    m_pktBuffer.at(harqId).birsrSentSlots.clear();
+ }
+ 
+ Ptr<PacketBurst>
+@@ -288,18 +326,7 @@ NrSlUeMacHarq::HarqProcessTimerExpiry(uint8_t harqId)
+     NS_LOG_FUNCTION(this << +harqId);
+     NS_LOG_INFO("HARQ process ID " << +harqId << " timed out");
+     m_timeoutTrace(harqId);
+-    // If this was a dynamic grant, deallocate the HARQ process ID and Reset
+-    if (m_pktBuffer.at(harqId).multiplePdu)
+-    {
+-        FlushHarqBuffer(harqId);
+-    }
+-    else
+-    {
+-        m_idBuffer.push_back(harqId);
+-        NS_LOG_INFO("Deallocating ID " << +harqId << " remaining " << m_idBuffer.size());
+-        m_deallocateTrace(harqId, m_idBuffer.size());
+-        ResetHarqBuffer(harqId);
+-    }
++    DeallocateHarqProcessId(harqId);
+ }
+ 
+ void
+diff --git a/model/nr-sl-ue-mac-harq.h b/model/nr-sl-ue-mac-harq.h
+index d305cb5..c8c1dbc 100644
+--- a/model/nr-sl-ue-mac-harq.h
++++ b/model/nr-sl-ue-mac-harq.h
+@@ -16,6 +16,7 @@
+ #include <deque>
+ #include <map>
+ #include <optional>
++#include <set>
+ #include <unordered_set>
+ 
+ namespace ns3
+@@ -157,6 +158,11 @@ class NrSlUeMacHarq : public Object
+      * \param harqInfo Sidelink HARQ info structure
+      */
+     void RecvHarqFeedback(SlHarqInfo harqInfo);
++    bool OwnsSlHarq(uint32_t dst, uint8_t id) const;
++    void BeginSlTb(uint32_t dst, uint8_t id);
++    void EndSlSeries(uint32_t dst, uint8_t id);
++    void NotePsschTransmission(uint32_t dst, uint8_t id, uint64_t slot);
++    bool AcceptsSlFeedback(const SlHarqInfo& feedback) const;
+ 
+     /**
+      * Flush the HARQ buffer associated with the HARQ process ID.
+@@ -220,6 +226,7 @@ class NrSlUeMacHarq : public Object
+      */
+     struct NrSlProcessInfo
+     {
++        std::set<uint64_t> birsrSentSlots; //!< Attempts of the current TB only
+         Ptr<PacketBurst> pktBurst; //!< TB under HARQ
+         // maintain list of LCs contained in this TB
+         // used to signal HARQ failure to RLC handlers
+@@ -250,6 +257,7 @@ class NrSlUeMacHarq : public Object
+         0};                         //!< Number of SL processes allocated for multiple PDU grants
+     std::deque<uint8_t> m_idBuffer; //!< A container to store available HARQ/SL process IDs
+ 
++    TracedCallback<uint8_t, Ptr<const PacketBurst>> m_birsrFlush;
+     TracedCallback<const SlHarqInfo&> m_rxHarqFeedback; //!< Trace of SlHarqInfo
+     TracedCallback<uint8_t, uint32_t, bool, Time, std::size_t>
+         m_allocateTrace;                                    //!< Trace HARQ ID allocation
+diff --git a/model/nr-sl-ue-mac-scheduler-fixed-mcs.cc b/model/nr-sl-ue-mac-scheduler-fixed-mcs.cc
+index 7975c48..f48a0cc 100644
+--- a/model/nr-sl-ue-mac-scheduler-fixed-mcs.cc
++++ b/model/nr-sl-ue-mac-scheduler-fixed-mcs.cc
+@@ -125,6 +125,26 @@ void
+ NrSlUeMacSchedulerFixedMcs::DoRemoveNrSlLcConfigReq(uint8_t lcid, uint32_t dstL2Id)
+ {
+     NS_LOG_FUNCTION(this << lcid << dstL2Id);
++    auto dest = m_grantInfo.find(dstL2Id);
++    if (dest != m_grantInfo.end())
++        for (auto g = dest->second.begin(); g != dest->second.end();)
++        {
++            bool affected = false;
++            for (const auto& slot : g->slotAllocations)
++                for (const auto& pdu : slot.slRlcPduInfo)
++                    affected |= pdu.lcid == lcid;
++            if (!affected)
++            {
++                ++g;
++                continue;
++            }
++            for (const auto& slot : g->slotAllocations)
++                GetMac()->TraceSlReservation(7, g->harqId, slot);
++            GetMac()->CancelPublishedSlHarq(dstL2Id, g->harqId, 7);
++            if (GetMacHarq()->OwnsSlHarq(dstL2Id, g->harqId))
++                GetMacHarq()->DeallocateHarqProcessId(g->harqId);
++            g = dest->second.erase(g);
++        }
+     RemoveDstInfo(lcid, dstL2Id);
+     // Send confirmation to MAC
+     GetMac()->RemoveNrSlLcConfigCnf(lcid);
+@@ -259,6 +279,9 @@ NrSlUeMacSchedulerFixedMcs::DoSchedNrSlTriggerReq(const SfnSf& sfn)
+ {
+     NS_LOG_FUNCTION(this << sfn);
+ 
++    NS_ABORT_MSG_IF(m_allowMultipleDestinationsPerSlot,
++                    "Pinned SL PHY supports one PSCCH/PSSCH TB per UE/slot");
++    PrunePending(sfn);
+     if (!GetMacHarq()->GetNumAvailableHarqIds())
+     {
+         // Cannot create new grants at this time but there may be existing
+@@ -382,138 +405,28 @@ NrSlUeMacSchedulerFixedMcs::TxResourceReselectionCheck(const SfnSf& sfn,
+                                                        uint32_t dstL2Id,
+                                                        uint8_t lcId)
+ {
+-    NS_LOG_FUNCTION(this << sfn << dstL2Id << +lcId);
+-    const auto itDstInfo = m_dstMap.find(dstL2Id);
+-    const auto& lcgMap = itDstInfo->second->GetNrSlLCG();
+-
+-    bool isLcDynamic = lcgMap.begin()->second->IsLcDynamic(lcId);
+-    uint32_t lcBufferSize = lcgMap.begin()->second->GetTotalSizeOfLC(lcId);
+-    NS_LOG_DEBUG("LcId " << +lcId << " buffer size " << lcBufferSize);
+-    if (lcBufferSize == 0)
+-    {
+-        NS_LOG_DEBUG("Didn't pass, Empty buffer");
++    const auto& lcgMap = m_dstMap.at(dstL2Id)->GetNrSlLCG();
++    auto& lcg = lcgMap.begin()->second;
++    if (!lcg->GetTotalSizeOfLC(lcId))
+         return false;
+-    }
+-
+-    // Check if the LC has a grant
+-    const auto itGrantInfo = m_grantInfo.find(dstL2Id);
+-    bool grantFoundForDest = itGrantInfo != m_grantInfo.end() ? true : false;
+-    bool grantFoundForLc = false;
+-    std::vector<GrantInfo>::iterator itGrantFoundLc;
+-    if (grantFoundForDest)
+-    {
+-        // Look in all the grants of the destination
+-        for (auto itGrantVector = itGrantInfo->second.begin();
+-             itGrantVector != itGrantInfo->second.end();
+-             ++itGrantVector)
+-        {
+-            if (itGrantVector->slotAllocations.size() == 0)
+-            {
+-                continue;
+-            }
+-            // Look if any of the RLC PDUs correspond to the LCID
+-            for (const auto& it : itGrantVector->slotAllocations.begin()->slRlcPduInfo)
+-            {
+-                if (it.lcid == lcId)
+-                {
+-                    NS_LOG_DEBUG("LcId " << +lcId << " already has a grant ");
+-                    grantFoundForLc = true;
+-                    break;
+-                }
+-            }
+-            if (grantFoundForLc)
+-            {
+-                itGrantFoundLc = itGrantVector;
+-                break;
+-            }
+-        }
+-    }
+-    bool pass = false;
+-    if (isLcDynamic)
+-    {
+-        // Currently we do not support grant reevaluation/reselection for dynamic grants.
+-        // Only the LCs with no grant at the moment and data to transmit will pass the check.
+-        if (!grantFoundForLc && lcBufferSize > 0)
+-        {
+-            NS_LOG_DEBUG("Passed, Fresh dynamic grant required");
+-            pass = true;
+-        }
+-    }
+-    else // SPS
+-    {
+-        if (lcBufferSize > 0)
+-        {
+-            if (!grantFoundForLc)
+-            {
+-                NS_LOG_DEBUG("Passed, Fresh SPS grant required");
+-                pass = true;
+-            }
+-            else
+-            {
+-                // Currently the only grant reselection that is supported for SPS grants are those
+-                // governed by the slResoReselCounter, cReselCounter and slProbResourceKeep
+-                NS_LOG_DEBUG("slResoReselCounter " << +itGrantFoundLc->slResoReselCounter
+-                                                   << " cReselCounter "
+-                                                   << itGrantFoundLc->cReselCounter);
+-                if (itGrantFoundLc->slResoReselCounter == 0)
+-                {
+-                    if (itGrantFoundLc->cReselCounter > 0)
+-                    {
+-                        double randProb = m_ueSelectedUniformVariable->GetValue(0, 1);
+-                        double slProbResourceKeep = GetMac()->GetSlProbResourceKeep();
+-                        if (slProbResourceKeep > randProb)
+-                        {
+-                            NS_LOG_INFO(
+-                                "slProbResourceKeep ("
+-                                << slProbResourceKeep << ") > randProb (" << randProb << ")"
+-                                << ", Keeping the SPS grant, restarting slResoReselCounter");
+-                            // keeping the resource, reassign the same sidelink resource
+-                            // re-selection counter we chose while creating the fresh grant
+-                            itGrantFoundLc->slResoReselCounter =
+-                                itGrantFoundLc->prevSlResoReselCounter;
+-                            auto timeout =
+-                                GetSpsGrantTimeout(sfn,
+-                                                   itGrantFoundLc->prevSlResoReselCounter,
+-                                                   itGrantFoundLc->rri);
+-                            bool renewed [[maybe_unused]] =
+-                                GetMacHarq()->RenewHarqProcessIdTimer(itGrantFoundLc->harqId,
+-                                                                      timeout);
+-                            NS_ASSERT_MSG(renewed, "Timer failed to renew");
+-                        }
+-                        else
+-                        {
+-                            // Clear the grant.
+-                            itGrantInfo->second.erase(itGrantFoundLc);
+-                            NS_LOG_INFO("Passed, slProbResourceKeep ("
+-                                        << slProbResourceKeep << ") <= randProb (" << randProb
+-                                        << ")"
+-                                        << ", Clearing the SPS grant");
+-                            GetMacHarq()->DeallocateHarqProcessId(itGrantFoundLc->harqId);
+-                            pass = true;
+-                        }
+-                    }
+-                    else
+-                    {
+-                        // Clear the grant
+-                        itGrantInfo->second.erase(itGrantFoundLc);
+-                        NS_LOG_INFO("Passed, cReselCounter == 0, Clearing the SPS grant");
+-                        pass = true;
+-                        GetMacHarq()->DeallocateHarqProcessId(itGrantFoundLc->harqId);
+-                    }
+-                }
+-                else
+-                {
+-                    NS_LOG_DEBUG("slResoReselCounter != 0");
+-                }
+-            }
+-        }
+-    }
+-    if (!pass)
++    const bool dynamic = lcg->IsLcDynamic(lcId);
++    // The original keep branch reused erased iterators and empty grant sets.
++    // This constrained profile explicitly uses fresh SPS reselection (keep=0).
++    if (!dynamic)
+     {
+-        NS_LOG_DEBUG("Didn't pass the check");
++        NS_ABORT_MSG_IF(GetMac()->GetSlProbResourceKeep() != 0.0,
++                        "R5 SPS profile requires slProbResourceKeep=0");
++        if (GetMac()->HasPublishedSlLc(dstL2Id, lcId))
++            return false;
+     }
+-
+-    return pass;
++    auto dest = m_grantInfo.find(dstL2Id);
++    if (dest != m_grantInfo.end())
++        for (const auto& grant : dest->second)
++            for (const auto& slot : grant.slotAllocations)
++                for (const auto& pdu : slot.slRlcPduInfo)
++                    if (pdu.lcid == lcId)
++                        return false;
++    return true;
+ }
+ 
+ uint32_t
+@@ -791,7 +704,7 @@ NrSlUeMacSchedulerFixedMcs::LogicalChannelPrioritization(
+         // further filtering out any candidates that overlap with already
+         // scheduled grants within the selection window.
+         std::list<SlResourceInfo> filteredReso;
+-        filteredReso = FilterTxOpportunities(GetMac()->GetCandidateResources(sfn, params));
++        filteredReso = FilterTxOpportunities(GetMac()->GetCandidateResources(sfn, params), allocationInfo.m_rri);
+         if (filteredReso.size() == 0)
+         {
+             NS_LOG_DEBUG("Resources not found");
+@@ -938,111 +851,19 @@ NrSlUeMacSchedulerFixedMcs::CreateSpsGrant(const SfnSf& sfn,
+                                            bool harqEnabled,
+                                            Time rri)
+ {
+-    NS_LOG_FUNCTION(this << sfn << harqEnabled << rri);
+-    // itGrantInfo iterates a map of a vector of GrantInfo items
+-    auto itGrantInfo = m_grantInfo.find(slotAllocList.begin()->dstL2Id);
+-
+-    if (itGrantInfo == m_grantInfo.end())
+-    {
+-        NS_LOG_DEBUG("New destination " << slotAllocList.begin()->dstL2Id);
+-        GrantInfo grant = CreateSpsGrantInfo(slotAllocList, rri);
+-        auto timeout = GetSpsGrantTimeout(sfn, grant.slResoReselCounter, rri);
+-        auto harqId =
+-            GetMacHarq()->AllocateHarqProcessId(slotAllocList.begin()->dstL2Id, true, timeout);
+-        if (!harqId.has_value())
+-        {
+-            NS_LOG_WARN("Unable to create grant, HARQ Id not available");
+-            return;
+-        }
+-        grant.harqId = harqId.value();
+-        grant.harqEnabled = harqEnabled;
+-        std::vector<GrantInfo> grantVector;
+-        grantVector.push_back(grant);
+-        NotifyGrantCreated(grant);
+-        itGrantInfo =
+-            m_grantInfo.emplace(std::make_pair(slotAllocList.begin()->dstL2Id, grantVector)).first;
+-        NS_LOG_INFO("New SPS grant created to new destination "
+-                    << slotAllocList.begin()->dstL2Id << " with HARQ ID " << +grant.harqId
+-                    << " HARQ enabled " << +grant.harqEnabled);
+-    }
+-    else
+-    {
+-        NS_LOG_DEBUG("Destination " << slotAllocList.begin()->dstL2Id << " found");
+-        // Destination exists
+-        bool grantFound = false;
+-        auto itGrantVector = itGrantInfo->second.begin();
+-        for (; itGrantVector != itGrantInfo->second.end(); ++itGrantVector)
+-        {
+-            if (itGrantVector->rri == rri &&
+-                itGrantVector->slotAllocations.begin()->slRlcPduInfo.size() ==
+-                    slotAllocList.begin()->slRlcPduInfo.size())
+-            {
+-                uint16_t foundLcs = 0;
+-                for (auto itGrantRlcPdu : itGrantVector->slotAllocations.begin()->slRlcPduInfo)
+-                {
+-                    for (auto itNewRlcPdu : slotAllocList.begin()->slRlcPduInfo)
+-                    {
+-                        if (itGrantRlcPdu.lcid == itNewRlcPdu.lcid)
+-                        {
+-                            NS_LOG_DEBUG("Found matching logical channel ID "
+-                                         << +itGrantRlcPdu.lcid << " in existing grant");
+-                            foundLcs++;
+-                            break;
+-                        }
+-                    }
+-                }
+-                NS_LOG_DEBUG("Checking if the found LCs "
+-                             << foundLcs << " matches the slRlcPduInfo.size() "
+-                             << itGrantVector->slotAllocations.begin()->slRlcPduInfo.size());
+-                if (foundLcs == itGrantVector->slotAllocations.begin()->slRlcPduInfo.size())
+-                {
+-                    grantFound = true;
+-                    break;
+-                    // itGrantVector normally points to the found grant at this point
+-                }
+-            }
+-        }
+-        if (grantFound)
+-        {
+-            // This case corresponds to slResoReselCounter going to zero but
+-            // the grant still existing-- can it happen?
+-            // If this is reachable code, the below needs to be reworked
+-            // to avoid copying harq ID to a new grant without updating the timer
+-            NS_FATAL_ERROR("Check whether this code is unreachable");
+-            // Update
+-            NS_ASSERT_MSG(
+-                itGrantVector->slResoReselCounter == 0,
+-                "Sidelink resource counter must be zero before assigning new grant for dst "
+-                    << slotAllocList.begin()->dstL2Id);
+-            uint8_t prevHarqId = itGrantVector->harqId;
+-            GrantInfo grant = CreateSpsGrantInfo(slotAllocList, rri);
+-            *itGrantVector = grant;
+-            itGrantVector->harqId = prevHarqId; // Preserve previous ID
+-            NS_LOG_INFO("Updated SPS grant to destination "
+-                        << slotAllocList.begin()->dstL2Id << " with HARQ ID "
+-                        << itGrantVector->harqId << " HARQ enabled " << +grant.harqEnabled);
+-        }
+-        else
+-        {
+-            // Insert
+-            GrantInfo grant = CreateSpsGrantInfo(slotAllocList, rri);
+-            auto timeout = GetSpsGrantTimeout(sfn, grant.slResoReselCounter, rri);
+-            auto harqId =
+-                GetMacHarq()->AllocateHarqProcessId(slotAllocList.begin()->dstL2Id, true, timeout);
+-            if (!harqId.has_value())
+-            {
+-                NS_LOG_WARN("Unable to create grant, HARQ Id not available");
+-                return;
+-            }
+-            grant.harqId = harqId.value();
+-            grant.harqEnabled = harqEnabled;
+-            itGrantInfo->second.push_back(grant);
+-            NotifyGrantCreated(grant);
+-            NS_LOG_INFO("New SPS grant created to existing destination "
+-                        << slotAllocList.begin()->dstL2Id << " with HARQ ID " << +grant.harqId
+-                        << " HARQ enabled " << +grant.harqEnabled);
+-        }
+-    }
++    GrantInfo grant = CreateSpsGrantInfo(slotAllocList, rri);
++    const auto dst = slotAllocList.begin()->dstL2Id;
++    auto timeout = std::max(GetSpsGrantTimeout(sfn, grant.slResoReselCounter, rri),
++                            GetDynamicGrantTimeout(sfn, grant.slotAllocations,
++                                                   harqEnabled, GetMac()->GetPsfchPeriod()));
++    auto harq = GetMacHarq()->AllocateHarqProcessId(dst, true, timeout);
++    if (!harq.has_value())
++        return;
++    grant.harqId = harq.value();
++    grant.harqEnabled = harqEnabled;
++    TrackPending(grant);
++    NotifyGrantCreated(grant);
++    m_grantInfo[dst].push_back(grant);
+ }
+ 
+ Time
+@@ -1071,12 +892,12 @@ NrSlUeMacSchedulerFixedMcs::GetDynamicGrantTimeout(const SfnSf& sfn,
+     // MinTimeGapPsfch has elapsed Therefore, find the this PSFCH-enabled slot, and set the timeout
+     // value to (PSFCH-enabled slot + 1 - current slot) * timePerSlot
+     SfnSf futureSlot = it->sfn;
+-    futureSlot.Add(1);
++    futureSlot.Add(GetMac()->GetSlMinTimeGapPsfch());
+     while (!GetMac()->SlotHasPsfch(futureSlot))
+     {
+         futureSlot.Add(1);
+     }
+-    auto timeout = timePerSlot * (futureSlot.Normalize() + 1 - sfn.Normalize());
++    auto timeout = timePerSlot * (futureSlot.Normalize() + 2 - sfn.Normalize());
+     NS_LOG_DEBUG("Timeout (with HARQ FB): " << timeout.As(Time::US));
+     return timeout;
+ }
+@@ -1086,92 +907,18 @@ NrSlUeMacSchedulerFixedMcs::CreateSinglePduGrant(const SfnSf& sfn,
+                                                  const std::set<SlGrantResource>& slotAllocList,
+                                                  bool harqEnabled)
+ {
+-    NS_LOG_FUNCTION(this << sfn << harqEnabled);
+-    auto itGrantInfo = m_grantInfo.find(slotAllocList.begin()->dstL2Id);
+-
+-    if (itGrantInfo == m_grantInfo.end())
+-    {
+-        // New destination
+-        NS_LOG_DEBUG("New destination " << slotAllocList.begin()->dstL2Id);
+-        auto timeout =
+-            GetDynamicGrantTimeout(sfn, slotAllocList, harqEnabled, GetMac()->GetPsfchPeriod());
+-        auto harqId =
+-            GetMacHarq()->AllocateHarqProcessId(slotAllocList.begin()->dstL2Id, false, timeout);
+-        if (!harqId.has_value())
+-        {
+-            NS_LOG_WARN("Unable to create grant, HARQ Id not available");
+-            return;
+-        }
+-        GrantInfo grant = CreateSinglePduGrantInfo(slotAllocList);
+-        grant.harqId = harqId.value();
+-        grant.harqEnabled = harqEnabled;
+-        NotifyGrantCreated(grant);
+-        std::vector<GrantInfo> grantVector;
+-        grantVector.push_back(grant);
+-        itGrantInfo =
+-            m_grantInfo.emplace(std::make_pair(slotAllocList.begin()->dstL2Id, grantVector)).first;
+-        NS_LOG_INFO("New dynamic grant created to new destination "
+-                    << slotAllocList.begin()->dstL2Id << " with HARQ ID " << +grant.harqId
+-                    << " HARQ enabled " << +grant.harqEnabled);
+-    }
+-    else
+-    {
+-        // Destination exists
+-        NS_LOG_DEBUG("Destination " << slotAllocList.begin()->dstL2Id << " found");
+-        bool grantFound = false;
+-        auto itGrantVector = itGrantInfo->second.begin();
+-        for (; itGrantVector != itGrantInfo->second.end(); ++itGrantVector)
+-        {
+-            if (itGrantVector->slotAllocations.begin()->slRlcPduInfo.size() ==
+-                slotAllocList.begin()->slRlcPduInfo.size())
+-            {
+-                uint16_t foundLcs = 0;
+-                for (auto itGrantRlcPdu : itGrantVector->slotAllocations.begin()->slRlcPduInfo)
+-                {
+-                    for (auto itNewRlcPdu : slotAllocList.begin()->slRlcPduInfo)
+-                    {
+-                        if (itGrantRlcPdu.lcid == itNewRlcPdu.lcid)
+-                        {
+-                            foundLcs++;
+-                            break;
+-                        }
+-                    }
+-                }
+-                if (foundLcs == itGrantVector->slotAllocations.begin()->slRlcPduInfo.size())
+-                {
+-                    grantFound = true;
+-                    break;
+-                    // itGrantVector normally points to the found grant at this point
+-                }
+-            }
+-        }
+-        if (grantFound)
+-        {
+-            NS_FATAL_ERROR("Attempt to update dynamic grant-- shouldn't happen");
+-        }
+-        else
+-        {
+-            // Insert
+-            auto timeout =
+-                GetDynamicGrantTimeout(sfn, slotAllocList, harqEnabled, GetMac()->GetPsfchPeriod());
+-            NS_LOG_INFO("Inserting dynamic grant with timeout of " << timeout.As(Time::MS));
+-            auto harqId =
+-                GetMacHarq()->AllocateHarqProcessId(slotAllocList.begin()->dstL2Id, false, timeout);
+-            if (!harqId.has_value())
+-            {
+-                NS_LOG_WARN("Unable to create grant, HARQ Id not available");
+-                return;
+-            }
+-            GrantInfo grant = CreateSinglePduGrantInfo(slotAllocList);
+-            grant.harqId = harqId.value();
+-            grant.harqEnabled = harqEnabled;
+-            NotifyGrantCreated(grant);
+-            itGrantInfo->second.push_back(grant);
+-            NS_LOG_INFO("New dynamic grant created to existing destination "
+-                        << slotAllocList.begin()->dstL2Id << " with HARQ ID " << +grant.harqId
+-                        << " HARQ enabled " << +grant.harqEnabled);
+-        }
+-    }
++    const auto dst = slotAllocList.begin()->dstL2Id;
++    auto timeout = GetDynamicGrantTimeout(sfn, slotAllocList, harqEnabled,
++                                          GetMac()->GetPsfchPeriod());
++    auto harq = GetMacHarq()->AllocateHarqProcessId(dst, false, timeout);
++    if (!harq.has_value())
++        return;
++    GrantInfo grant = CreateSinglePduGrantInfo(slotAllocList);
++    grant.harqId = harq.value();
++    grant.harqEnabled = harqEnabled;
++    TrackPending(grant);
++    NotifyGrantCreated(grant);
++    m_grantInfo[dst].push_back(grant);
+ }
+ 
+ NrSlUeMacScheduler::GrantInfo
+@@ -1231,7 +978,8 @@ NrSlUeMacSchedulerFixedMcs::CreateSpsGrantInfo(const std::set<SlGrantResource>&
+             }
+             // Future slot may not have the same PSFCH status as the original slot
+             slAlloc.slHasPsfch = GetMac()->SlotHasPsfch(slAlloc.sfn);
+-            slAlloc.slPsschSymLength = slAlloc.slHasPsfch ? 9 : 12;
++            slAlloc.slPsschSymLength = it.slPsschSymLength + (it.slHasPsfch ? 3 : 0)
++                                     - (slAlloc.slHasPsfch ? 3 : 0);
+             bool insertStatus = grant.slotAllocations.emplace(slAlloc).second;
+             NS_ASSERT_MSG(insertStatus, "slot allocation already exist");
+         }
+@@ -1287,7 +1035,12 @@ NrSlUeMacSchedulerFixedMcs::CheckForGrantsToPublish(const SfnSf& sfn)
+         for (auto itGrantVector = itGrantInfo.second.begin();
+              itGrantVector != itGrantInfo.second.end();)
+         {
+-            if (!itGrantVector->isDynamic && itGrantVector->slResoReselCounter == 0)
++            if (itGrantVector->slotAllocations.empty())
++            {
++                itGrantVector = itGrantInfo.second.erase(itGrantVector);
++                continue;
++            }
++            if (GetMac()->HasPublishedSlHarq(itGrantInfo.first, itGrantVector->harqId))
+             {
+                 ++itGrantVector;
+                 continue;
+@@ -1335,12 +1088,20 @@ NrSlUeMacSchedulerFixedMcs::CheckForGrantsToPublish(const SfnSf& sfn)
+                 itGrantVector->slotAllocations.erase(slotIt);
+                 slotIt = itGrantVector->slotAllocations.begin();
+             }
++            if (!itGrantVector->isDynamic && itGrantVector->slotAllocations.empty())
++            {
++                GetMacHarq()->EndSlSeries(currentSlot.dstL2Id, grant.harqId);
++                NS_ABORT_MSG_UNLESS(GetMacHarq()->RenewHarqProcessIdTimer(
++                    grant.harqId, GetDynamicGrantTimeout(sfn, grant.slotAllocations,
++                                                        grant.harqEnabled, GetMac()->GetPsfchPeriod())),
++                    "Failed to renew final SPS TB timer");
++            }
+             GetMac()->SchedNrSlConfigInd(currentSlot.dstL2Id, grant);
+             NS_LOG_INFO("Publishing grant with " << grant.slotAllocations.size()
+                                                  << " slots to destination " << currentSlot.dstL2Id
+                                                  << " HARQ ID " << +grant.harqId);
+ 
+-            if (itGrantVector->isDynamic)
++            if (itGrantVector->slotAllocations.empty())
+             {
+                 itGrantVector = itGrantInfo.second.erase(itGrantVector);
+             }
+@@ -1382,62 +1143,77 @@ NrSlUeMacSchedulerFixedMcs::OverlappedResources(const SfnSf& firstSfn,
+     }
+ }
+ 
+-std::list<SlResourceInfo>
+-NrSlUeMacSchedulerFixedMcs::FilterTxOpportunities(std::list<SlResourceInfo> txOppr)
++void
++NrSlUeMacSchedulerFixedMcs::TrackPending(GrantInfo& grant)
+ {
+-    NS_LOG_FUNCTION(this);
+-
+-    if (txOppr.empty())
++    auto own = GetMac()->GetPublishedSlSlots();
++    for (const auto& dest : m_grantInfo)
++        for (const auto& g : dest.second)
++            for (const auto& slot : g.slotAllocations)
++                NS_ABORT_MSG_UNLESS(own.insert(slot.sfn.Normalize()).second,
++                                    "Duplicate active SL owner");
++    std::set<SlGrantResource> tracked;
++    for (auto slot : grant.slotAllocations)
+     {
+-        return txOppr;
++        NS_ABORT_MSG_UNLESS(own.insert(slot.sfn.Normalize()).second &&
++                            GetMac()->IsSlPoolSlot(slot.sfn), "Invalid pending reservation");
++        slot.birsrReservationId = ++m_r5NextReservationId;
++        tracked.insert(slot);
++        GetMac()->TraceSlReservation(0, grant.harqId, slot);
+     }
++    grant.slotAllocations.swap(tracked);
++}
+ 
+-    SlGrantResource dummyAlloc;
+-    for (const auto& itDst : m_grantInfo)
+-    {
+-        for (auto itGrantVector = itDst.second.begin(); itGrantVector != itDst.second.end();
+-             ++itGrantVector)
++void
++NrSlUeMacSchedulerFixedMcs::PrunePending(const SfnSf& sfn)
++{
++    for (auto& dest : m_grantInfo)
++        for (auto g = dest.second.begin(); g != dest.second.end();)
+         {
+-            for (auto itGrantAlloc = itGrantVector->slotAllocations.begin();
+-                 itGrantAlloc != itGrantVector->slotAllocations.end();
+-                 itGrantAlloc++)
++            if (g->slotAllocations.empty())
+             {
+-                auto itTxOppr = txOppr.begin();
+-                while (itTxOppr != txOppr.end())
+-                {
+-                    if (m_allowMultipleDestinationsPerSlot)
+-                    {
+-                        if (OverlappedResources(itGrantAlloc->sfn,
+-                                                itGrantAlloc->slPsschSubChStart,
+-                                                itGrantAlloc->slPsschSubChLength,
+-                                                itTxOppr->sfn,
+-                                                itTxOppr->slSubchannelStart,
+-                                                itTxOppr->slSubchannelLength))
+-                        {
+-                            itTxOppr = txOppr.erase(itTxOppr);
+-                        }
+-                        else
+-                        {
+-                            ++itTxOppr;
+-                        }
+-                    }
+-                    else
+-                    {
+-                        // Disallow scheduling again on a previously scheduled slot
+-                        if (itGrantAlloc->sfn == itTxOppr->sfn)
+-                        {
+-                            itTxOppr = txOppr.erase(itTxOppr);
+-                        }
+-                        else
+-                        {
+-                            ++itTxOppr;
+-                        }
+-                    }
+-                }
++                g = dest.second.erase(g);
++                continue;
++            }
++            if (g->slotAllocations.begin()->sfn.Normalize() < sfn.Normalize() ||
++                !GetMacHarq()->OwnsSlHarq(dest.first, g->harqId))
++            {
++                for (const auto& slot : g->slotAllocations)
++                    GetMac()->TraceSlReservation(5, g->harqId, slot);
++                // If the series has expired, the process must not own any published TB.
++                GetMac()->CancelPublishedSlHarq(dest.first, g->harqId, 5);
++                if (GetMacHarq()->OwnsSlHarq(dest.first, g->harqId))
++                    GetMacHarq()->DeallocateHarqProcessId(g->harqId);
++                g = dest.second.erase(g);
+             }
++            else
++                ++g;
+         }
+-    }
++}
+ 
++std::list<SlResourceInfo>
++NrSlUeMacSchedulerFixedMcs::FilterTxOpportunities(std::list<SlResourceInfo> txOppr, Time rri)
++{
++    // Upstream supports one TB per UE/slot, even for disjoint RB allocations.
++    // Union of both ownership domains; never includes other vehicles.
++    auto own = GetMac()->GetPublishedSlSlots();
++    for (const auto& dest : m_grantInfo)
++        for (const auto& g : dest.second)
++            for (const auto& slot : g.slotAllocations)
++                NS_ABORT_MSG_UNLESS(own.insert(slot.sfn.Normalize()).second,
++                                    "Duplicate active SL owner");
++    const uint16_t period = rri.IsZero() ? 0 : GetMac()->GetResvPeriodInSlots(rri);
++    const uint16_t count = period ? m_reselCounter : 1;
++    txOppr.remove_if([&](const SlResourceInfo& candidate) {
++        for (uint16_t i = 0; i < count; ++i)
++        {
++            auto slot = candidate.sfn;
++            slot.Add(i * period);
++            if (own.count(slot.Normalize()) || !GetMac()->IsSlPoolSlot(slot))
++                return true;
++        }
++        return false;
++    });
+     return txOppr;
+ }
+ 
+@@ -1528,6 +1304,8 @@ NrSlUeMacSchedulerFixedMcs::DoNrSlAllocation(
+     NS_ASSERT_MSG(candResources.size() > 0,
+                   "Scheduler received an empty resource list from UE MAC");
+ 
++    m_r5PeriodSlots = allocationInfo.m_rri.IsZero() ? 0 :
++                      GetMac()->GetResvPeriodInSlots(allocationInfo.m_rri);
+     std::list<SlResourceInfo> selectedTxOpps;
+     // blind retransmission corresponds to HARQ enabled AND (PSFCH period == 0)
+     if (allocationInfo.m_harqEnabled && (GetMac()->GetPsfchPeriod() == 0))
+@@ -1547,6 +1325,7 @@ NrSlUeMacSchedulerFixedMcs::DoNrSlAllocation(
+     {
+         SlGrantResource slotAlloc;
+         slotAlloc.sfn = itTxOpps->sfn;
++        slotAlloc.slHasPsfch = GetMac()->SlotHasPsfch(slotAlloc.sfn);
+         slotAlloc.dstL2Id = dstInfo->GetDstL2Id();
+         slotAlloc.priority = allocationInfo.m_priority;
+         slotAlloc.slRlcPduInfo = allocationInfo.m_allocatedRlcPdus;
+@@ -1593,7 +1372,9 @@ NrSlUeMacSchedulerFixedMcs::OverlappedSlots(const std::list<SlResourceInfo>& res
+ {
+     for (const auto& it : resources)
+     {
+-        if (it.sfn == candidate.sfn)
++        auto a = it.sfn.Normalize();
++        auto b = candidate.sfn.Normalize();
++        if (a == b || (m_r5PeriodSlots && a % m_r5PeriodSlots == b % m_r5PeriodSlots))
+         {
+             return true;
+         }
+@@ -1716,6 +1497,8 @@ NrSlUeMacSchedulerFixedMcs::IsCandidateResourceEligible(const std::list<SlResour
+                                                         const SlResourceInfo& resourceInfo) const
+ {
+     NS_LOG_FUNCTION(txOpps.size() << resourceInfo.sfn.Normalize());
++    if (OverlappedSlots(txOpps, resourceInfo))
++        return false;
+     if (txOpps.size() == 0)
+     {
+         NS_LOG_DEBUG("Resource " << resourceInfo.sfn.Normalize()
+diff --git a/model/nr-sl-ue-mac-scheduler-fixed-mcs.h b/model/nr-sl-ue-mac-scheduler-fixed-mcs.h
+index dbfb9cc..8b3314b 100644
+--- a/model/nr-sl-ue-mac-scheduler-fixed-mcs.h
++++ b/model/nr-sl-ue-mac-scheduler-fixed-mcs.h
+@@ -174,7 +174,11 @@ class NrSlUeMacSchedulerFixedMcs : public NrSlUeMacScheduler
+      * \param txOppr The list of available slots
+      * \return The list of resources which are not used by any existing unpublished grant.
+      */
+-    std::list<SlResourceInfo> FilterTxOpportunities(std::list<SlResourceInfo> txOppr);
++    std::list<SlResourceInfo> FilterTxOpportunities(std::list<SlResourceInfo> txOppr, Time rri);
++    void TrackPending(GrantInfo& grant);
++    void PrunePending(const SfnSf& sfn);
++    uint64_t m_r5NextReservationId{0};
++    uint16_t m_r5PeriodSlots{0};
+ 
+     /**
+      * \brief Calculate a timeout value for the grant allocation.
+diff --git a/model/nr-sl-ue-mac.cc b/model/nr-sl-ue-mac.cc
+index 36dd270..342eb95 100644
+--- a/model/nr-sl-ue-mac.cc
++++ b/model/nr-sl-ue-mac.cc
+@@ -35,6 +35,7 @@
+ 
+ #include <algorithm>
+ #include <bitset>
++#include <limits>
+ 
+ namespace ns3
+ {
+@@ -116,6 +117,30 @@ NrSlUeMac::GetTypeId()
+                           PointerValue(),
+                           MakePointerAccessor(&NrSlUeMac::m_nrSlHarq),
+                           MakePointerChecker<NrSlUeMacHarq>())
++            .AddTraceSource("BirSrReservation",
++                            "UE-local reservation lifecycle: 0 pending, 1 published, 2 committed, 3 ACK, 4 empty, 5 expiry, 6 cancellation, 7 bearer removal",
++                            MakeTraceSourceAccessor(&NrSlUeMac::m_birsrReservation),
++                            "ns3::NrSlUeMac::BirSrReservation")
++            .AddTraceSource("BirSrFeedbackDecision",
++                            "Feedback association to current local TB",
++                            MakeTraceSourceAccessor(&NrSlUeMac::m_birsrFeedbackDecision),
++                            "ns3::NrSlUeMac::BirSrFeedbackDecision")
++            .AddTraceSource("BirSrGrantIssued",
++                            "Grant actually published by sidelink scheduler to MAC",
++                            MakeTraceSourceAccessor(&NrSlUeMac::m_birsrGrantIssued),
++                            "ns3::BirSrGrantIssuedCallback")
++            .AddTraceSource("BirSrSensingRx",
++                            "Decoded SCI observation at MAC availability",
++                            MakeTraceSourceAccessor(&NrSlUeMac::m_birsrSensingRx),
++                            "ns3::BirSrSensingRxCallback")
++            .AddTraceSource("BirSrBsr",
++                            "Actual RLC queue report to sidelink MAC",
++                            MakeTraceSourceAccessor(&NrSlUeMac::m_birsrBsr),
++                            "ns3::BirSrBsrCallback")
++            .AddTraceSource("BirSrHarqEnqueue",
++                            "RLC PDU placed in sidelink HARQ buffer",
++                            MakeTraceSourceAccessor(&NrSlUeMac::m_birsrHarqEnqueue),
++                            "ns3::BirSrHarqEnqueueCallback")
+             .AddTraceSource("SlPscchScheduling",
+                             "Information regarding NR SL PSCCH UE scheduling",
+                             MakeTraceSourceAccessor(&NrSlUeMac::m_slPscchScheduling),
+@@ -147,6 +172,79 @@ NrSlUeMac::NrSlUeMac()
+     m_nrSlHarq->InitHarqBuffer(MAX_SIDELINK_PROCESS_MULTIPLE_PDU, MAX_SIDELINK_PROCESS);
+ }
+ 
++std::set<uint64_t>
++NrSlUeMac::GetPublishedSlSlots() const
++{
++    std::set<uint64_t> slots;
++    for (const auto& dest : m_slGrants)
++        for (const auto& grant : dest.second)
++            for (const auto& slot : grant.slotAllocations)
++                NS_ABORT_MSG_UNLESS(slots.insert(slot.sfn.Normalize()).second,
++                                    "Conflicting published SL reservations");
++    return slots;
++}
++
++bool
++NrSlUeMac::HasPublishedSlHarq(uint32_t dst, uint8_t harq) const
++{
++    auto it = m_slGrants.find(dst);
++    if (it != m_slGrants.end())
++        for (const auto& grant : it->second)
++            if (grant.harqId == harq && !grant.slotAllocations.empty())
++                return true;
++    return false;
++}
++
++bool
++NrSlUeMac::HasPublishedSlLc(uint32_t dst, uint8_t lc) const
++{
++    auto it = m_slGrants.find(dst);
++    if (it != m_slGrants.end())
++        for (const auto& grant : it->second)
++            for (const auto& slot : grant.slotAllocations)
++                for (const auto& pdu : slot.slRlcPduInfo)
++                    if (pdu.lcid == lc)
++                        return true;
++    return false;
++}
++
++bool
++NrSlUeMac::IsSlPoolSlot(const SfnSf& sfn) const
++{
++    return m_slTxPool->IsSidelinkSlot(GetBwpId(), m_poolId, sfn.Normalize());
++}
++
++uint8_t
++NrSlUeMac::GetSlMinTimeGapPsfch() const
++{
++    return m_slTxPool->GetMinTimeGapPsfch(GetBwpId(), m_poolId);
++}
++
++void
++NrSlUeMac::TraceSlReservation(uint8_t action, uint8_t harq, const SlGrantResource& slot)
++{
++    m_birsrReservation(action, harq, slot);
++}
++
++void
++NrSlUeMac::CancelPublishedSlHarq(uint32_t dst, uint8_t harq, uint8_t action)
++{
++    auto it = m_slGrants.find(dst);
++    if (it == m_slGrants.end())
++        return;
++    for (auto g = it->second.begin(); g != it->second.end();)
++    {
++        if (g->harqId != harq)
++        {
++            ++g;
++            continue;
++        }
++        for (const auto& slot : g->slotAllocations)
++            TraceSlReservation(action, harq, slot);
++        g = it->second.erase(g);
++    }
++}
++
+ void
+ NrSlUeMac::SchedNrSlConfigInd(uint32_t dstL2Id, const NrSlGrant& grant)
+ {
+@@ -155,6 +253,19 @@ NrSlUeMac::SchedNrSlConfigInd(uint32_t dstL2Id, const NrSlGrant& grant)
+     NS_LOG_INFO("Received grant to dstL2Id " << dstL2Id << " on HARQ ID " << +grant.harqId
+                                              << " containing " << grant.slotAllocations.size()
+                                              << " slots and RRI " << grant.rri.As(Time::MS));
++    NS_ABORT_MSG_UNLESS(!grant.slotAllocations.empty() &&
++                        grant.slotAllocations.begin()->ndi, "Invalid SL TB publication");
++    NS_ABORT_MSG_IF(HasPublishedSlHarq(dstL2Id, grant.harqId), "HARQ TB still published");
++    auto own = GetPublishedSlSlots();
++    for (const auto& slot : grant.slotAllocations)
++    {
++        NS_ABORT_MSG_UNLESS(slot.dstL2Id == dstL2Id && IsSlPoolSlot(slot.sfn) &&
++                            own.insert(slot.sfn.Normalize()).second,
++                            "SL publication overlaps own reservation or leaves pool");
++    }
++    m_nrSlHarq->BeginSlTb(dstL2Id, grant.harqId);
++    for (const auto& slot : grant.slotAllocations)
++        TraceSlReservation(1, grant.harqId, slot);
+     auto it = m_slGrants.find(dstL2Id);
+     if (it == m_slGrants.end())
+     {
+@@ -168,6 +279,7 @@ NrSlUeMac::SchedNrSlConfigInd(uint32_t dstL2Id, const NrSlGrant& grant)
+         NS_LOG_DEBUG("Inserting new grant to " << dstL2Id);
+         it->second.push_back(grant);
+     }
++    m_birsrGrantIssued(dstL2Id, grant);
+     // The grant has a set of SlGrantResource.  One of these slots will be for
+     // new data and some for retransmissions.  For the new data slots, notify
+     // the RLC layer of transmission opportunities.
+@@ -264,6 +376,29 @@ NrSlUeMac::DoSlotIndication(const SfnSf& sfn)
+             GetImsi());
+     }
+ 
++    for (auto& dest : m_slGrants)
++    {
++        for (auto g = dest.second.begin(); g != dest.second.end();)
++        {
++            if (g->slotAllocations.empty() ||
++                g->slotAllocations.begin()->sfn.Normalize() < sfn.Normalize() ||
++                !m_nrSlHarq->OwnsSlHarq(dest.first, g->harqId))
++            {
++                for (const auto& slot : g->slotAllocations)
++                    TraceSlReservation(5, g->harqId, slot);
++                if (m_nrSlHarq->OwnsSlHarq(dest.first, g->harqId))
++                {
++                    if (g->rri.IsZero())
++                        m_nrSlHarq->DeallocateHarqProcessId(g->harqId);
++                    else
++                        m_nrSlHarq->FlushHarqBuffer(g->harqId);
++                }
++                g = dest.second.erase(g);
++            }
++            else
++                ++g;
++        }
++    }
+     // Scheduling can occur on any slot boundary
+     m_nrSlUeMacScheduler->SchedNrSlTriggerReq(sfn);
+ 
+@@ -363,7 +498,7 @@ NrSlUeMac::GetCandidateResourcesPrivate(const SfnSf& sfn,
+     }
+     NS_ABORT_MSG_UNLESS(CheckT1WithinTproc1(sfn, m_t1),
+                         "Configured T1 " << m_t1 << " is greater than Tproc1 for this numerology");
+-    SensingTraceReport report; // for tracing
++    SensingTraceReport report{}; // for tracing (initialize all fields)
+     report.m_sfn = sfn;
+     report.m_t0 = txPool->GetNrSlSensWindInSlots(bwpId, poolId, slotPeriod);
+     report.m_tProc0 = m_tproc0;
+@@ -443,6 +578,12 @@ NrSlUeMac::GetCandidateResourcesPrivate(const SfnSf& sfn,
+     if (m_enableSensing && sensingData.empty() && transmitHistory.empty())
+     {
+         NS_LOG_DEBUG("No sensing or data found: Total slots selected " << mTotal);
++        // No filtering takes place: the effective candidate set is unchanged.
++        report.m_candidateResourcesSizeAfterStep5 = candidateResources.size();
++        // RSRP filtering was not evaluated on this early-return path.
++        // INT_MIN is a diagnostic sentinel, not an RSRP threshold in dBm.
++        report.m_initialRsrpThreshold = std::numeric_limits<int>::min();
++        report.m_finalRsrpThreshold = std::numeric_limits<int>::min();
+         m_tracedSensingAlgorithm(report, candidateResources, sensingData, transmitHistory);
+         return candidateResources;
+     }
+@@ -878,6 +1019,7 @@ NrSlUeMac::DoReceiveSensingData(SensingData sensingData)
+     {
+         // oldest data will be at the front of the queue
+         m_sensingData.push_back(sensingData);
++        m_birsrSensingRx(sensingData);
+     }
+ }
+ 
+@@ -1025,93 +1167,29 @@ NrSlUeMac::DoNrSlSlotIndication(const SfnSf& sfn)
+                 NS_LOG_INFO("Grant at : Frame = " << currentSlot.sfn.GetFrame()
+                                                   << " SF = " << +currentSlot.sfn.GetSubframe()
+                                                   << " slot = " << +currentSlot.sfn.GetSlot());
+-                if (currentSlot.ndi)
++                // A publication reserves a slot, but only a populated TB uses RF.
++                auto pb = m_nrSlHarq->GetPacketBurst(currentSlot.dstL2Id, currentGrant.harqId);
++                if (!pb || !pb->GetNPackets())
+                 {
+-                    Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+-                    pb = m_nrSlHarq->GetPacketBurst(currentSlot.dstL2Id, currentGrant.harqId);
+-                    if (pb->GetNPackets() > 0)
+-                    {
+-                        m_nrSlMacPduTxed = true;
+-
+-                        NS_ASSERT_MSG(pb->GetNPackets() > 0,
+-                                      "Packet burst for HARQ id " << +currentGrant.harqId
+-                                                                  << " is empty");
+-                        for (const auto& itPkt : pb->GetPackets())
+-                        {
+-                            NS_LOG_INFO("Sending PSSCH MAC PDU (1st Tx) dstL2Id: "
+-                                        << currentSlot.dstL2Id
+-                                        << " harqId: " << +currentGrant.harqId
+-                                        << " Packet Size: " << itPkt->GetSize());
+-                            m_nrSlUePhySapProvider->SendPsschMacPdu(itPkt, currentSlot.dstL2Id);
+-                        }
+-                    }
+-                    else
+-                    {
+-                        // A grant with NDI has been published but there is
+-                        // no data in the HARQ buffer.  This can occur if the
+-                        // application supported by SPS has stopped.
+-                        m_nrSlMacPduTxed = false;
+-                        NS_LOG_DEBUG("Wasted grant opportunity ");
+-                        itGrant = itGrantMap.second.erase(itGrant);
+-                        continue;
+-                    }
+-                    itGrant->tbTxCounter++;
+-                }
+-                else
+-                {
+-                    // retx from MAC HARQ buffer
+-                    // we might want to match the LC ids in currentGrant.slRlcPduInfo and
+-                    // the LC ids whose packets are in the packet burst in the HARQ
+-                    // buffer. I am not doing it at the moment as it might slow down
+-                    // the simulation.
+-                    itGrant->tbTxCounter++;
+-                    Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+-                    pb = m_nrSlHarq->GetPacketBurst(currentSlot.dstL2Id, currentGrant.harqId);
+-                    if (pb && pb->GetNPackets() > 0)
+-                    {
+-                        m_nrSlMacPduTxed = true;
+-                        NS_ASSERT_MSG(pb->GetNPackets() > 0,
+-                                      "Packet burst for HARQ id " << +currentGrant.harqId
+-                                                                  << " is empty");
+-                        for (const auto& itPkt : pb->GetPackets())
+-                        {
+-                            NS_LOG_DEBUG("Sending PSSCH MAC PDU (Rtx) dstL2Id: "
+-                                         << currentSlot.dstL2Id
+-                                         << " harqId: " << +currentGrant.harqId
+-                                         << " Packet Size: " << itPkt->GetSize());
+-                            m_nrSlUePhySapProvider->SendPsschMacPdu(itPkt, currentSlot.dstL2Id);
+-                        }
+-                    }
+-                    else
+-                    {
+-                        NS_LOG_DEBUG("Wasted Retx opportunity");
+-                    }
+-                }
+-                // Remove current slot allocation from this grant
+-                if (currentGrant.tbTxCounter == currentGrant.nSelected)
+-                {
+-                    // Remove this grant from the queue before continuing to next grant
+-                    removeGrant = true;
+-                    NS_LOG_DEBUG("No slot allocations remain for grant to " << currentSlot.dstL2Id);
+-                    // Blind retransmissions if HARQ enabled and PSFCH period == 0
+-                    if (!itGrant->harqEnabled ||
+-                        (itGrant->harqEnabled &&
+-                         (m_slTxPool->GetPsfchPeriod(GetBwpId(), m_poolId) == 0)))
+-                    {
+-                        // No retransmissions remain of this TB
+-                        m_nrSlHarq->FlushHarqBuffer(itGrant->harqId);
+-                    }
+-                }
+-                itGrant->slotAllocations.erase(currentSlotIt);
+-                if (!m_nrSlMacPduTxed)
+-                {
+-                    // NR SL MAC PDU was not txed. It can happen if RLC buffer was empty
+-                    NS_LOG_DEBUG("Slot wasted at : Frame = "
+-                                 << currentSlot.sfn.GetFrame()
+-                                 << " SF = " << +currentSlot.sfn.GetSubframe()
+-                                 << " slot = " << currentSlot.sfn.GetSlot());
++                    for (const auto& slot : itGrant->slotAllocations)
++                        TraceSlReservation(pb ? 4 : 5, itGrant->harqId, slot);
++                    if (pb && itGrant->rri.IsZero())
++                        m_nrSlHarq->DeallocateHarqProcessId(itGrant->harqId);
++                    itGrant = itGrantMap.second.erase(itGrant);
+                     continue;
+                 }
++                NS_ABORT_MSG_IF(atLeastOneTransmissionInSlot, "Self-overlap at SL MAC handoff");
++                m_nrSlMacPduTxed = true;
++                m_nrSlHarq->NotePsschTransmission(currentSlot.dstL2Id, currentGrant.harqId,
++                                                 sfn.Normalize());
++                TraceSlReservation(2, currentGrant.harqId, currentSlot);
++                for (const auto& pkt : pb->GetPackets())
++                    m_nrSlUePhySapProvider->SendPsschMacPdu(pkt, currentSlot.dstL2Id);
++                ++itGrant->tbTxCounter;
++                itGrant->slotAllocations.erase(currentSlotIt);
++                removeGrant = itGrant->slotAllocations.empty();
++                if (removeGrant && (!itGrant->harqEnabled || GetPsfchPeriod() == 0))
++                    m_nrSlHarq->FlushHarqBuffer(itGrant->harqId);
+                 atLeastOneTransmissionInSlot = true;
+ 
+                 // prepare and send SCI format 2A message
+@@ -1392,6 +1470,7 @@ NrSlUeMac::DoTransmitNrSlRlcPdu(const NrSlMacSapProvider::NrSlRlcPduParameters&
+     NS_LOG_DEBUG("Adding packet in HARQ buffer for HARQ id "
+                  << +params.harqProcessId << " pkt size " << params.pdu->GetSize());
+     m_nrSlHarq->AddPacket(params.dstL2Id, params.lcid, params.harqProcessId, params.pdu);
++    m_birsrHarqEnqueue(params.pdu, params.dstL2Id, params.harqProcessId);
+     m_nrSlUeMacScheduler->NotifyNrSlRlcPduDequeue(params.dstL2Id,
+                                                   params.lcid,
+                                                   params.pdu->GetSize());
+@@ -1424,6 +1503,7 @@ NrSlUeMac::DoReportNrSlBufferStatus(
+         m_nrSlBsrReceived.insert(std::make_pair(slLcId, params));
+     }
+ 
++    m_birsrBsr(params);
+     m_nrSlUeMacScheduler->SchedNrSlRlcBufferReq(params);
+ }
+ 
+@@ -1473,6 +1553,20 @@ NrSlUeMac::DoRemoveNrSlLc(uint8_t slLcId, uint32_t srcL2Id, uint32_t dstL2Id)
+                   "could not find Sidelink LCID " << slLcId);
+     if (srcL2Id == m_srcL2Id)
+     {
++        const auto dstGrants = m_slGrants.find(dstL2Id);
++        std::set<uint8_t> affected;
++        if (dstGrants != m_slGrants.end())
++            for (const auto& g : dstGrants->second)
++                for (const auto& slot : g.slotAllocations)
++                    for (const auto& pdu : slot.slRlcPduInfo)
++                        if (pdu.lcid == slLcId)
++                            affected.insert(g.harqId);
++        for (auto id : affected)
++        {
++            CancelPublishedSlHarq(dstL2Id, id, 7);
++            if (m_nrSlHarq->OwnsSlHarq(dstL2Id, id))
++                m_nrSlHarq->DeallocateHarqProcessId(id);
++        }
+         m_nrSlUeMacScheduler->RemoveNrSlLcConfigReq(slLcId, dstL2Id);
+     }
+     m_nrSlLcInfoMap.erase(slLcIdentifier);
+@@ -1483,19 +1577,12 @@ NrSlUeMac::DoResetNrSlLcMap()
+ {
+     NS_LOG_FUNCTION(this);
+ 
+-    auto it = m_nrSlLcInfoMap.begin();
+-
+-    while (it != m_nrSlLcInfoMap.end())
+-    {
+-        if (it->first.lcId > 3) // SL DRB LC starts from 4
+-        {
+-            m_nrSlLcInfoMap.erase(it);
+-        }
+-        else
+-        {
+-            it++;
+-        }
+-    }
++    std::vector<SidelinkLcIdentifier> remove;
++    for (const auto& entry : m_nrSlLcInfoMap)
++        if (entry.first.lcId > 3)
++            remove.push_back(entry.first);
++    for (const auto& lc : remove)
++        DoRemoveNrSlLc(lc.lcId, lc.srcL2Id, lc.dstL2Id);
+ }
+ 
+ void
+@@ -1705,35 +1792,12 @@ NrSlUeMac::DoReceivePsfch(uint32_t sendingNodeId, SlHarqInfo harqInfo)
+     NS_LOG_FUNCTION(this << sendingNodeId << harqInfo.m_rnti);
+     if (harqInfo.m_txRnti == GetRnti() && harqInfo.m_bwpIndex == GetBwpId())
+     {
+-        // This HARQ is for us.  If this is a HARQ ACK, check whether to cancel
+-        // a pending grant for retransmitting the associated TB.
++        bool valid = m_nrSlHarq->AcceptsSlFeedback(harqInfo);
++        m_birsrFeedbackDecision(harqInfo, valid);
++        if (!valid)
++            return;
+         if (harqInfo.IsReceivedOk())
+-        {
+-            // Look for the std::deque of NrSlGrant objects corresponding to
+-            // this dstL2Id
+-            auto itNrSlGrantMap = m_slGrants.find(harqInfo.m_dstL2Id);
+-            if (itNrSlGrantMap != m_slGrants.end())
+-            {
+-                // Iterate the std::deque to find the NrSlGrant with a
+-                // matching HARQ process ID
+-                for (auto itNrSlGrant = itNrSlGrantMap->second.begin();
+-                     itNrSlGrant != itNrSlGrantMap->second.end();)
+-                {
+-                    if (itNrSlGrant->harqId == harqInfo.m_harqProcessId)
+-                    {
+-                        NS_LOG_DEBUG("HARQ ACK: erasing grant to " << harqInfo.m_dstL2Id
+-                                                                   << " with HARQ process ID "
+-                                                                   << +harqInfo.m_harqProcessId);
+-                        itNrSlGrant = itNrSlGrantMap->second.erase(itNrSlGrant);
+-                        break;
+-                    }
+-                    else
+-                    {
+-                        ++itNrSlGrant;
+-                    }
+-                }
+-            }
+-        }
++            CancelPublishedSlHarq(harqInfo.m_dstL2Id, harqInfo.m_harqProcessId, 3);
+         m_nrSlHarq->RecvHarqFeedback(harqInfo);
+     }
+ }
+diff --git a/model/nr-sl-ue-mac.h b/model/nr-sl-ue-mac.h
+index 3a545bd..28df281 100644
+--- a/model/nr-sl-ue-mac.h
++++ b/model/nr-sl-ue-mac.h
+@@ -136,6 +136,14 @@ class NrSlUeMac : public NrUeMac
+      * \param grant The sidelink grant
+      */
+     void SchedNrSlConfigInd(uint32_t dstL2Id, const NrSlGrant& grant);
++    // Published MAC grants are authoritative, not a second copy of the scheduler ledger.
++    std::set<uint64_t> GetPublishedSlSlots() const;
++    bool HasPublishedSlHarq(uint32_t dst, uint8_t harq) const;
++    bool HasPublishedSlLc(uint32_t dst, uint8_t lc) const;
++    bool IsSlPoolSlot(const SfnSf& sfn) const;
++    uint8_t GetSlMinTimeGapPsfch() const;
++    void TraceSlReservation(uint8_t action, uint8_t harq, const SlGrantResource& slot);
++    void CancelPublishedSlHarq(uint32_t dst, uint8_t harq, uint8_t action);
+ 
+     // CSCHED API primitive for NR Sidelink
+     /**
+@@ -854,6 +862,12 @@ class NrSlUeMac : public NrUeMac
+      * Trace information regarding NR Sidelink PSSCH UE scheduling.
+      * SlPsschUeMacStatParameters (see nr-sl-phy-mac-common.h)
+      */
++    TracedCallback<uint32_t, const NrSlGrant&> m_birsrGrantIssued;
++    TracedCallback<uint8_t, uint8_t, const SlGrantResource&> m_birsrReservation;
++    TracedCallback<const SlHarqInfo&, bool> m_birsrFeedbackDecision;
++    TracedCallback<const SensingData&> m_birsrSensingRx;
++    TracedCallback<const NrSlMacSapProvider::NrSlReportBufferStatusParameters&> m_birsrBsr;
++    TracedCallback<Ptr<const Packet>, uint32_t, uint8_t> m_birsrHarqEnqueue;
+     TracedCallback<SlPsschUeMacStatParameters>
+         m_slPsschScheduling; //!< NR SL PSCCH scheduling trace source
+ 
+diff --git a/model/nr-spectrum-phy.cc b/model/nr-spectrum-phy.cc
+index 7a14dfc..02d9e3b 100644
+--- a/model/nr-spectrum-phy.cc
++++ b/model/nr-spectrum-phy.cc
+@@ -228,10 +228,26 @@ NrSpectrumPhy::GetTypeId()
+                             "Pathloss calculated for CTRL",
+                             MakeTraceSourceAccessor(&NrSpectrumPhy::m_dlDataPathlossTrace),
+                             "ns3::NrSpectrumPhy::DlPathlossTrace")
++            .AddTraceSource("BirSrSlRfTx",
++                            "PSSCH packet burst passed to the actual spectrum channel",
++                            MakeTraceSourceAccessor(&NrSpectrumPhy::m_birsrSlRfTx),
++                            "ns3::BirSrRfTxCallback")
++            .AddTraceSource("BirSrSlCtrlTx",
++                            "Actual PSCCH transmission duration and active frequency bins",
++                            MakeTraceSourceAccessor(&NrSpectrumPhy::m_birsrSlCtrlTx),
++                            "ns3::BirSrCtrlTxCallback")
++            .AddTraceSource("BirSrSlFeedbackTx",
++                            "PSFCH duration and feedback message count at actual transmission",
++                            MakeTraceSourceAccessor(&NrSpectrumPhy::m_birsrSlFeedbackTx),
++                            "ns3::BirSrFeedbackTxCallback")
+             .AddTraceSource("RxPscchTraceUe",
+                             "The PSCCH transmission received by the User Device",
+                             MakeTraceSourceAccessor(&NrSpectrumPhy::m_rxPscchTraceUe),
+                             "ns3::SlRxCtrlPacketTraceParams::TracedCallback")
++            .AddTraceSource("BirSrRxEligibility",
++                            "Receiver-local expectation and decoded SCI2 qualification",
++                            MakeTraceSourceAccessor(&NrSpectrumPhy::m_r5RxEligibility),
++                            "ns3::NrSpectrumPhy::BirSrRxEligibility")
+             .AddTraceSource("RxPsschTraceUe",
+                             "The PSSCH transmission received by the User Device",
+                             MakeTraceSourceAccessor(&NrSpectrumPhy::m_rxPsschTraceUe),
+@@ -1954,6 +1970,10 @@ NrSpectrumPhy::StartTxSlCtrlFrames(const Ptr<PacketBurst>& pb, Time duration)
+ 
+         if (m_channel)
+         {
++            uint32_t bins = 0;
++            for (auto it = m_txPsd->ConstValuesBegin(); it != m_txPsd->ConstValuesEnd(); ++it)
++                if (*it > 0) ++bins;
++            m_birsrSlCtrlTx(duration, bins);
+             m_channel->StartTx(txParams);
+         }
+         else
+@@ -2036,6 +2056,10 @@ NrSpectrumPhy::StartTxSlFeedback(const std::list<Ptr<NrSlHarqFeedbackMessage>>&
+ 
+         if (m_channel)
+         {
++            uint32_t bins = 0;
++            for (auto it = m_txPsd->ConstValuesBegin(); it != m_txPsd->ConstValuesEnd(); ++it)
++                if (*it > 0) ++bins;
++            m_birsrSlFeedbackTx(duration, static_cast<uint32_t>(feedbackList.size()), bins);
+             m_channel->StartTx(txParams);
+         }
+         else
+@@ -2089,6 +2113,7 @@ NrSpectrumPhy::StartTxSlDataFrames(const Ptr<PacketBurst>& pb, Time duration)
+ 
+         if (m_channel)
+         {
++            m_birsrSlRfTx(pb, duration);
+             m_channel->StartTx(txParams);
+         }
+         else
+@@ -2510,28 +2535,21 @@ NrSpectrumPhy::RxSlPssch(std::vector<uint32_t> paramIndexes)
+ 
+     // Compute error on PSSCH
+     // Create a mapping between the packet tag and the index of the packet bursts.
+-    for (uint32_t i = 0; i < m_slRxSigParamInfo.size(); i++)
++    for (uint32_t pktIndex : paramIndexes)
+     {
+-        uint32_t pktIndex = paramIndexes[i];
+ 
+         Ptr<NrSpectrumSignalParametersSlDataFrame> dataParams =
+             DynamicCast<NrSpectrumSignalParametersSlDataFrame>(
+                 m_slRxSigParamInfo.at(pktIndex).params);
+-        std::list<Ptr<Packet>>::const_iterator j = dataParams->packetBurst->Begin();
+-        // Even though there may be multiple data packets, they all have
+-        // the same tag, however, there is SCI-stage 2 packet in this burst which
+-        // does not have the tag. We do not expect any other packet type in this
+-        // burst. Let's make sure.
+         LteRadioBearerTag tag;
+-        if (!(*j)->PeekPacketTag(tag))
+-        {
+-            NrSlSciF2aHeader sciF2a;
+-            if ((*j)->PeekHeader(sciF2a) != 5 /*5 bytes is the fixed size of SCI format 2a*/)
++        bool foundData = false;
++        for (const auto& p : dataParams->packetBurst->GetPackets())
++            if (p->PeekPacketTag(tag))
+             {
+-                NS_FATAL_ERROR("Invalid PSSCH packet type! I didn't find any radio bearer tag "
+-                               "neither any NrSlSciF2aHeader");
++                foundData = true;
++                break;
+             }
+-        }
++        NS_ABORT_MSG_UNLESS(foundData, "PSSCH has no tagged data PDU");
+         SlTransportBlocks::iterator itTb = m_slTransportBlocks.find(tag.GetRnti());
+         // Note: m_slRxSigParamInfo, contains all the received
+         // PSSCH transmissions. On the other hand, m_slTransportBlocks contains
+@@ -2550,6 +2568,14 @@ NrSpectrumPhy::RxSlPssch(std::vector<uint32_t> paramIndexes)
+             NS_LOG_DEBUG("Continuing because RNTI " << tag.GetRnti() << " not found");
+             continue;
+         }
++        if (!(itTb->second.expectedTb.sfn == ueRx->GetPhy(GetBwpId())->GetCurrentSfnSf()) ||
++            itTb->second.expectedTb.rbBitmap != m_slRxSigParamInfo.at(pktIndex).rbBitmap)
++        {
++            m_r5RxEligibility(tag.GetRnti(), itTb->second.expectedTb.dstId,
++                              ueRx->GetPhy(GetBwpId())->GetCurrentSfnSf().Normalize(), 1);
++            NS_LOG_DEBUG("Rejecting stale SL expected slot/resource");
++            continue;
++        }
+         itTb->second.sinrPerceived = m_slSinrPerceived.at(pktIndex);
+         itTb->second.pktIndex = pktIndex;
+         NS_LOG_DEBUG("Updating SINR for RNTI " << tag.GetRnti());
+@@ -2655,6 +2681,7 @@ NrSpectrumPhy::RxSlPssch(std::vector<uint32_t> paramIndexes)
+             // check the decodification of SCI stage 2 with a random probability
+             sciF2aCorrupted =
+                 m_random->GetValue() > tbIt.second.outputEmForSci2->m_tbler ? false : true;
++            sciF2aCorrupted = sciF2aCorrupted || rbCollided;
+             tbIt.second.isSci2Corrupted = sciF2aCorrupted;
+             NS_LOG_DEBUG(this << " SCI stage 2 decoding, errorRate "
+                               << tbIt.second.outputEmForSci2->m_tbler << " corrupt "
+@@ -2663,6 +2690,8 @@ NrSpectrumPhy::RxSlPssch(std::vector<uint32_t> paramIndexes)
+             {
+                 NS_LOG_DEBUG(this << " PSSCH SCI stage 2 decoding failed, errorRate "
+                                   << tbIt.second.outputEmForSci2->m_tbler);
++                m_r5RxEligibility(tbIt.first, tbIt.second.expectedTb.dstId,
++                                  tbIt.second.expectedTb.sfn.Normalize(), 2);
+                 m_slSci2aDecodeFailures++;
+                 // If SCI stage 2 is corrupted, data is also corrupted.
+                 tbIt.second.isDataCorrupted = true;
+@@ -2703,8 +2732,37 @@ NrSpectrumPhy::RxSlPssch(std::vector<uint32_t> paramIndexes)
+                 NS_LOG_DEBUG(this << " PSSCH SCI stage 2 decoding succeeded, errorRate "
+                                   << tbIt.second.outputEmForSci2->m_tbler);
+             }
+-            if (sciF2a.GetNdi())
++            // Only use decoded SCI-2 for destination validation. A stale predicted
++            // grant cannot authorize data decoding, HARQ state changes or feedback
++            // for a transport block addressed to a different destination.
++            if (sciF2a.GetDstId() != tbIt.second.expectedTb.dstId)
++            {
++                m_r5RxEligibility(tbIt.first, tbIt.second.expectedTb.dstId,
++                                  tbIt.second.expectedTb.sfn.Normalize(), 3);
++                NS_LOG_WARN("Rejecting mismatched SL expected TB: RNTI " << tbIt.first
++                            << " expected dst " << tbIt.second.expectedTb.dstId
++                            << " decoded dst " << sciF2a.GetDstId());
++                continue;
++            }
++
++            if (!ueRx->GetPhy(GetBwpId())->IsSlRxDestination(sciF2a.GetDstId()))
++            {
++                m_r5RxEligibility(tbIt.first, sciF2a.GetDstId(),
++                                  tbIt.second.expectedTb.sfn.Normalize(), 5);
++                continue;
++            }
++            const auto key = std::make_pair(tbIt.first, sciF2a.GetHarqId());
++            m_r5RxEligibility(tbIt.first, sciF2a.GetDstId(),
++                              tbIt.second.expectedTb.sfn.Normalize(), 4);
++            const auto context = std::make_pair(uint32_t(sciF2a.GetDstId()),
++                                                 tbIt.second.expectedTb.birsrOriginSlot);
++            auto old = m_r5RxHarqContext.find(key);
++            bool fresh = sciF2a.GetNdi() || old == m_r5RxHarqContext.end() ||
++                         old->second != context;
++            m_r5RxHarqContext[key] = context;
++            if (fresh)
+             {
++                m_harqPhyModule->ResetSlDataHarqProcessStatus(tbIt.first, sciF2a.GetHarqId());
+                 NS_LOG_DEBUG("RemovePrevDecoded: " << +sciF2a.GetHarqId()
+                                                    << " for the packets received from RNTI "
+                                                    << tbIt.first << " rv " << +sciF2a.GetRv());
+@@ -2714,8 +2772,18 @@ NrSpectrumPhy::RxSlPssch(std::vector<uint32_t> paramIndexes)
+             // Do not dispatch already decoded TBs to UE PHY (may be a blind retx)
+             if (m_harqPhyModule->IsPrevDecoded(tbIt.first, sciF2a.GetHarqId()))
+             {
+-                NS_LOG_DEBUG(
+-                    "Do not dispatch already decoded TB; may be blind retx: " << tbIt.first);
++                if (tbIt.second.isHarqEnabled && !m_phySlHarqFeedbackCallback.IsNull())
++                {
++                    SlHarqInfo fb;
++                    fb.m_txRnti = tbIt.first;
++                    fb.m_rnti = ueRx->GetPhy(GetBwpId())->GetRnti();
++                    fb.m_dstL2Id = sciF2a.GetDstId();
++                    fb.m_harqProcessId = sciF2a.GetHarqId();
++                    fb.m_bwpIndex = GetBwpId();
++                    fb.m_birsrTxSlot = tbIt.second.expectedTb.sfn.Normalize();
++                    fb.m_harqStatus = SlHarqInfo::ACK;
++                    m_phySlHarqFeedbackCallback(fb);
++                }
+                 continue;
+             }
+ 
+@@ -2801,8 +2869,42 @@ NrSpectrumPhy::RxSlPssch(std::vector<uint32_t> paramIndexes)
+         }
+         else // No error model enabled
+         {
+-            if (sciF2a.GetNdi())
++            if (m_dropTbOnRbCollisionEnabled &&
++                std::any_of(tbIt.second.expectedTb.rbBitmap.begin(),
++                            tbIt.second.expectedTb.rbBitmap.end(),
++                            [&](int rb) { return collidedRbBitmap.count(rb); }))
++                continue;
++            // Only use decoded SCI-2 for destination validation. A stale predicted
++            // grant cannot authorize data decoding, HARQ state changes or feedback
++            // for a transport block addressed to a different destination.
++            if (sciF2a.GetDstId() != tbIt.second.expectedTb.dstId)
++            {
++                m_r5RxEligibility(tbIt.first, tbIt.second.expectedTb.dstId,
++                                  tbIt.second.expectedTb.sfn.Normalize(), 3);
++                NS_LOG_WARN("Rejecting mismatched SL expected TB: RNTI " << tbIt.first
++                            << " expected dst " << tbIt.second.expectedTb.dstId
++                            << " decoded dst " << sciF2a.GetDstId());
++                continue;
++            }
++
++            if (!ueRx->GetPhy(GetBwpId())->IsSlRxDestination(sciF2a.GetDstId()))
+             {
++                m_r5RxEligibility(tbIt.first, sciF2a.GetDstId(),
++                                  tbIt.second.expectedTb.sfn.Normalize(), 5);
++                continue;
++            }
++            const auto key = std::make_pair(tbIt.first, sciF2a.GetHarqId());
++            m_r5RxEligibility(tbIt.first, sciF2a.GetDstId(),
++                              tbIt.second.expectedTb.sfn.Normalize(), 4);
++            const auto context = std::make_pair(uint32_t(sciF2a.GetDstId()),
++                                                 tbIt.second.expectedTb.birsrOriginSlot);
++            auto old = m_r5RxHarqContext.find(key);
++            bool fresh = sciF2a.GetNdi() || old == m_r5RxHarqContext.end() ||
++                         old->second != context;
++            m_r5RxHarqContext[key] = context;
++            if (fresh)
++            {
++                m_harqPhyModule->ResetSlDataHarqProcessStatus(tbIt.first, sciF2a.GetHarqId());
+                 NS_LOG_DEBUG("RemovePrevDecoded: " << +sciF2a.GetHarqId()
+                                                    << " for the packets received from RNTI "
+                                                    << tbIt.first << " rv " << +sciF2a.GetRv());
+@@ -2812,6 +2914,18 @@ NrSpectrumPhy::RxSlPssch(std::vector<uint32_t> paramIndexes)
+             // Do not dispatch already decoded TBs to UE PHY (may be a blind retx)
+             if (m_harqPhyModule->IsPrevDecoded(tbIt.first, sciF2a.GetHarqId()))
+             {
++                if (tbIt.second.isHarqEnabled && !m_phySlHarqFeedbackCallback.IsNull())
++                {
++                    SlHarqInfo fb;
++                    fb.m_txRnti = tbIt.first;
++                    fb.m_rnti = ueRx->GetPhy(GetBwpId())->GetRnti();
++                    fb.m_dstL2Id = sciF2a.GetDstId();
++                    fb.m_harqProcessId = sciF2a.GetHarqId();
++                    fb.m_bwpIndex = GetBwpId();
++                    fb.m_birsrTxSlot = tbIt.second.expectedTb.sfn.Normalize();
++                    fb.m_harqStatus = SlHarqInfo::ACK;
++                    m_phySlHarqFeedbackCallback(fb);
++                }
+                 continue;
+             }
+ 
+@@ -2844,6 +2958,8 @@ NrSpectrumPhy::RxSlPssch(std::vector<uint32_t> paramIndexes)
+                 tbIt.second.isDataCorrupted = false;
+               }
+              */
++            if (!tbIt.second.isDataCorrupted)
++                m_harqPhyModule->IndicatePrevDecoded(tbIt.first, sciF2a.GetHarqId());
+         }
+ 
+         SlRxDataPacketTraceParams traceParams;
+@@ -2895,6 +3011,7 @@ NrSpectrumPhy::RxSlPssch(std::vector<uint32_t> paramIndexes)
+             slHarqInfo.m_dstL2Id = sciF2a.GetDstId();
+             slHarqInfo.m_harqProcessId = sciF2a.GetHarqId();
+             slHarqInfo.m_bwpIndex = GetBwpId();
++            slHarqInfo.m_birsrTxSlot = tbIt.second.expectedTb.sfn.Normalize();
+             if (GetTBInfo(tbIt).isDataCorrupted || GetTBInfo(tbIt).isSci2Corrupted)
+             {
+                 NS_LOG_DEBUG("Sending NACK HARQ feedback to SlHarqFeedback callback");
+@@ -2928,9 +3045,8 @@ void
+ NrSpectrumPhy::RxSlPsfch(std::vector<uint32_t> paramIndexes)
+ {
+     NS_LOG_FUNCTION(this << "Number of PSFCH messages:" << paramIndexes.size());
+-    for (uint32_t i = 0; i < m_slRxSigParamInfo.size(); i++)
++    for (uint32_t pktIndex : paramIndexes)
+     {
+-        uint32_t pktIndex = paramIndexes[i];
+         Ptr<NrSpectrumSignalParametersSlFeedback> feedbackParams =
+             DynamicCast<NrSpectrumSignalParametersSlFeedback>(
+                 m_slRxSigParamInfo.at(pktIndex).params);
+@@ -3037,7 +3153,7 @@ NrSpectrumPhy::AddSlExpectedTb(uint16_t rnti,
+                                const std::vector<int>& rbMap,
+                                uint8_t symStart,
+                                uint8_t numSym,
+-                               const SfnSf& sfn)
++                               const SfnSf& sfn, uint64_t origin)
+ {
+     NS_LOG_FUNCTION(this);
+     auto it = m_slTransportBlocks.find(rnti);
+@@ -3063,6 +3179,8 @@ NrSpectrumPhy::AddSlExpectedTb(uint16_t rnti,
+     auto tbInfo =
+         SlTransportBlockInfo(SlExpectedTb(dstId, tbSize, mcs, rbMap, symStart, numSym, sfn));
+ 
++    tbInfo.expectedTb.birsrOriginSlot = origin == std::numeric_limits<uint64_t>::max()
++                                     ? sfn.Normalize() : origin;
+     bool insertStatus = m_slTransportBlocks.emplace(std::make_pair(rnti, tbInfo)).second;
+ 
+     NS_ASSERT_MSG(insertStatus == true, "Unable to emplace the info of an NR SL expected TB");
+@@ -3075,6 +3193,29 @@ NrSpectrumPhy::AddSlExpectedTb(uint16_t rnti,
+                          << " numSym = " << static_cast<uint32_t>(numSym));
+ }
+ 
++uint64_t
++NrSpectrumPhy::GetSlExpectedOrigin(uint16_t rnti, uint32_t dst, const SfnSf& slot,
++                                  const std::vector<int>& rb) const
++{
++    auto it = m_slTransportBlocks.find(rnti);
++    if (it != m_slTransportBlocks.end())
++    {
++        const auto& e = it->second.expectedTb;
++        if (e.dstId == dst && e.sfn == slot && e.rbBitmap == rb)
++            return e.birsrOriginSlot;
++    }
++    return slot.Normalize();
++}
++
++void
++NrSpectrumPhy::DiscardSlExpectedTb(uint16_t rnti)
++{
++    if (m_slTransportBlocks.erase(rnti))
++    {
++        NS_LOG_DEBUG("Fresh SCI superseded expected SL TB from RNTI " << rnti);
++    }
++}
++
+ void
+ NrSpectrumPhy::ClearExpectedSlTb()
+ {
+diff --git a/model/nr-spectrum-phy.h b/model/nr-spectrum-phy.h
+index 615d686..37e7aa0 100644
+--- a/model/nr-spectrum-phy.h
++++ b/model/nr-spectrum-phy.h
+@@ -753,6 +753,9 @@ class NrSpectrumPhy : public SpectrumPhy
+     TracedCallback<Time>
+         m_channelOccupied; //!< trace callback that is notifying of total time that this spectrum
+                            //!< phy sees the channel occupied, by others and by itself
++    TracedCallback<Ptr<const PacketBurst>, Time> m_birsrSlRfTx;
++    TracedCallback<Time, uint32_t, uint32_t> m_birsrSlFeedbackTx;
++    TracedCallback<Time, uint32_t> m_birsrSlCtrlTx;
+     TracedCallback<Time> m_txDataTrace; //!< trace callback that is notifying when this spectrum phy
+                                         //!< starts to occupy the channel with data transmission
+     TracedCallback<Time> m_txCtrlTrace; //!< trace callback that is notifying when this spectrum phy
+@@ -902,6 +905,7 @@ class NrSpectrumPhy : public SpectrumPhy
+         uint8_t symStart{0};       //!< Sym start
+         uint8_t numSym{0};         //!< Num sym
+         SfnSf sfn;                 //!< SFN
++        uint64_t birsrOriginSlot{0}; //!< Receiver-local decoded SCI chain origin
+     };
+ 
+     /**
+@@ -1094,13 +1098,18 @@ class NrSpectrumPhy : public SpectrumPhy
+                          const std::vector<int>& rbMap,
+                          uint8_t symStart,
+                          uint8_t numSym,
+-                         const SfnSf& sfn);
++                         const SfnSf& sfn, uint64_t origin = std::numeric_limits<uint64_t>::max());
++    uint64_t GetSlExpectedOrigin(uint16_t rnti, uint32_t dst, const SfnSf& slot,
++                                 const std::vector<int>& rb) const;
+ 
+     /**
+      * \brief Clear the buffer of NR SL expected transport block
+      */
+     void ClearExpectedSlTb();
+ 
++    /** Discard an earlier same-slot expectation when fresh SCI-1 is decoded. */
++    void DiscardSlExpectedTb(uint16_t rnti);
++
+   private:
+     struct SinrStats
+     {
+@@ -1128,6 +1137,8 @@ class NrSpectrumPhy : public SpectrumPhy
+      * \param paramIndexes Indexes of received PSSCH signals/messages parameters
+      */
+     void RxSlPssch(std::vector<uint32_t> paramIndexes);
++    std::map<std::pair<uint16_t, uint8_t>, std::pair<uint32_t, uint64_t>> m_r5RxHarqContext;
++    TracedCallback<uint16_t, uint32_t, uint64_t, uint8_t> m_r5RxEligibility;
+     /**
+      * \brief Function to process received PSFCH signals/messages function
+      * \param paramIndexes Indexes of received PSFCH signals/messages parameters
+diff --git a/model/nr-ue-phy.cc b/model/nr-ue-phy.cc
+index 754463e..f6bf69b 100644
+--- a/model/nr-ue-phy.cc
++++ b/model/nr-ue-phy.cc
+@@ -1247,6 +1247,12 @@ NrUePhy::GetCurrentSfnSf() const
+     return m_currentSlot;
+ }
+ 
++bool
++NrUePhy::IsSlRxDestination(uint32_t dst) const
++{
++    return m_nrSlUePhySapUser && m_nrSlUePhySapUser->GetSlRxDestinations().count(dst);
++}
++
+ uint16_t
+ NrUePhy::GetRnti() const
+ {
+@@ -1910,8 +1916,8 @@ NrUePhy::SlData(const NrSlVarTtiAllocInfo& varTtiInfo)
+                             pktBurst,
+                             varTtiDuration - NanoSeconds(2.0),
+                             varTtiInfo);
+-        pktBurst = PopPsschPacketBurst();
+-    } while (pktBurst);
++        NS_ABORT_MSG_IF(PopPsschPacketBurst(), "Two SL TBs handed to one PHY DATA VarTTI");
++    } while (false);
+     return varTtiDuration;
+ }
+ 
+@@ -1999,13 +2005,14 @@ NrUePhy::SlFeedback(const NrSlVarTtiAllocInfo& varTtiInfo)
+     // the unique feedback that we want to return will be the first encountered.
+     std::list<Ptr<NrSlHarqFeedbackMessage>> uniqueFeedbackList;
+     auto it2 = feedbackList.begin();
+-    std::set<std::pair<uint16_t, uint8_t>> duplicateCheck;
++    std::set<std::tuple<uint16_t, uint8_t, uint32_t, uint64_t>> duplicateCheck;
+     while (it2 != feedbackList.end())
+     {
+         uint16_t rnti = (*it2)->GetSlHarqFeedback().m_txRnti;
+         uint8_t harqProcessId = (*it2)->GetSlHarqFeedback().m_harqProcessId;
+         // If insert() returns false, the (rnti, harqProcessId) already exists
+-        if (duplicateCheck.insert(std::make_pair(rnti, harqProcessId)).second)
++        if (duplicateCheck.emplace(rnti, harqProcessId, (*it2)->GetSlHarqFeedback().m_dstL2Id,
++                                   (*it2)->GetSlHarqFeedback().m_birsrTxSlot).second)
+         {
+             NS_LOG_DEBUG("Preparing HARQ feedback for sender RNTI " << rnti << " HARQ PID "
+                                                                     << +harqProcessId);
+@@ -2094,6 +2101,13 @@ NrUePhy::PhyPscchPduReceived(const Ptr<Packet>& p, const SpectrumValue& psd)
+ 
+     m_nrSlUePhySapUser->ReceiveSensingData(sensingData);
+ 
++    // A decoded current PSCCH supersedes a predicted retransmission for this
++    // transmitter in this slot, even when the current destination is not monitored.
++    // The upstream SpectrumPhy supports one expected SL TB per RNTI per slot.
++    const auto origin = m_spectrumPhy->GetSlExpectedOrigin(tag.GetRnti(), tag.GetDstL2Id(),
++                                                             tag.GetSfn(), rbBitMap);
++    m_spectrumPhy->DiscardSlExpectedTb(tag.GetRnti());
++
+     auto it = destinations.find(tag.GetDstL2Id());
+     if (it != destinations.end())
+     {
+@@ -2107,14 +2121,15 @@ NrUePhy::PhyPscchPduReceived(const Ptr<Packet>& p, const SpectrumValue& psd)
+                                        rbBitMap,
+                                        tag.GetSymStart(),
+                                        tag.GetNumSym(),
+-                                       tag.GetSfn());
+-        SaveFutureSlRxGrants(sciF1a, tag, sbChSize);
++                                       tag.GetSfn(), origin);
++
+     }
+     else
+     {
+         NS_LOG_INFO("Ignoring PSCCH! Destination " << tag.GetDstL2Id()
+                                                    << " is not monitored by RNTI " << m_rnti);
+     }
++    SaveFutureSlRxGrants(sciF1a, tag, sbChSize, origin);
+ }
+ 
+ void
+@@ -2134,75 +2149,61 @@ NrUePhy::PhyPsfchReceived(uint32_t sendingNodeId, SlHarqInfo harqInfo)
+ void
+ NrUePhy::SaveFutureSlRxGrants(const NrSlSciF1aHeader& sciF1a,
+                               const NrSlMacPduTag& tag,
+-                              const uint16_t sbChSize)
++                              const uint16_t sbChSize, uint64_t origin)
+ {
+     NS_LOG_FUNCTION(this);
+ 
+-    if (sciF1a.GetGapReTx1() != std::numeric_limits<uint8_t>::max())
+-    {
+-        uint16_t rbStart = sciF1a.GetIndexStartSbChReTx1() * sbChSize;
+-        uint16_t lastRbInPlusOne = (sciF1a.GetLengthSubChannel() * sbChSize) + rbStart;
+-        std::vector<int> rbBitMap;
+-        for (uint16_t i = rbStart; i < lastRbInPlusOne; ++i)
+-        {
+-            rbBitMap.push_back(i);
+-        }
+-        SlRxGrantInfo infoTb(tag.GetRnti(),
+-                             tag.GetDstL2Id(),
+-                             tag.GetTbSize(),
+-                             sciF1a.GetMcs(),
+-                             rbBitMap,
+-                             tag.GetSymStart(),
+-                             tag.GetNumSym(),
+-                             tag.GetSfn().GetFutureSfnSf(sciF1a.GetGapReTx1()));
+-        m_slRxGrants.push_back(infoTb);
+-    }
+-    if (sciF1a.GetGapReTx2() != std::numeric_limits<uint8_t>::max())
+-    {
+-        uint16_t rbStart = sciF1a.GetIndexStartSbChReTx2() * sbChSize;
+-        uint16_t lastRbInPlusOne = (sciF1a.GetLengthSubChannel() * sbChSize) + rbStart;
+-        std::vector<int> rbBitMap;
+-        for (uint16_t i = rbStart; i < lastRbInPlusOne; ++i)
+-        {
+-            rbBitMap.push_back(i);
+-        }
+-        SlRxGrantInfo infoTb(tag.GetRnti(),
+-                             tag.GetDstL2Id(),
+-                             tag.GetTbSize(),
+-                             sciF1a.GetMcs(),
+-                             rbBitMap,
+-                             tag.GetSymStart(),
+-                             tag.GetNumSym(),
+-                             tag.GetSfn().GetFutureSfnSf(sciF1a.GetGapReTx2()));
+-        m_slRxGrants.push_back(infoTb);
+-    }
+-
+-    NS_LOG_DEBUG("Expecting " << m_slRxGrants.size() << " future PSSCH slots without SCI 1-A");
+-    for (const auto& it : m_slRxGrants)
+-    {
+-        NS_LOG_DEBUG("Expecting on SfnSf " << it.sfn);
+-    }
++    const auto destinations = m_nrSlUePhySapUser->GetSlRxDestinations();
++    const auto poolId = m_nrSlUePhySapUser->GetSlActiveTxPoolId();
++    auto psfch = [&](const SfnSf& s) {
++        return m_slRxPool->SlotHasPsfch(s.Normalize(), GetBwpId(), poolId);
++    };
++    auto save = [&](uint8_t gap, uint8_t subchannel) {
++        if (gap == std::numeric_limits<uint8_t>::max() || gap == 0)
++            return;
++        auto future = tag.GetSfn().GetFutureSfnSf(gap);
++        // Fresh *decoded* SCI supersedes older predictions for the exact slot,
++        // even if this new destination is not locally monitored.
++        for (auto it = m_slRxGrants.begin(); it != m_slRxGrants.end();)
++            if (it->rnti == tag.GetRnti() && it->sfn == future)
++                it = m_slRxGrants.erase(it);
++            else
++                ++it;
++        if (!destinations.count(tag.GetDstL2Id()))
++            return;
++        if (!m_slRxPool->IsSidelinkSlot(GetBwpId(), poolId, future.Normalize()))
++            return;
++        std::vector<int> bitmap;
++        const uint16_t first = subchannel * sbChSize;
++        for (uint16_t rb = first; rb < first + sciF1a.GetLengthSubChannel() * sbChSize; ++rb)
++            bitmap.push_back(rb);
++        const auto numSym = tag.GetNumSym() + (psfch(tag.GetSfn()) ? 3 : 0)
++                           - (psfch(future) ? 3 : 0);
++        m_slRxGrants.emplace_back(tag.GetRnti(), tag.GetDstL2Id(), tag.GetTbSize(),
++                                 sciF1a.GetMcs(), bitmap, tag.GetSymStart(), numSym, future);
++        m_slRxGrants.back().birsrOriginSlot = origin;
++    };
++    save(sciF1a.GetGapReTx1(), sciF1a.GetIndexStartSbChReTx1());
++    save(sciF1a.GetGapReTx2(), sciF1a.GetIndexStartSbChReTx2());
+ }
+ 
+ void
+ NrUePhy::SendSlExpectedTbInfo(const SfnSf& s)
+ {
+     NS_LOG_FUNCTION(this);
+-    if (!m_slRxGrants.empty())
++    const auto destinations = m_nrSlUePhySapUser->GetSlRxDestinations();
++    for (auto it = m_slRxGrants.begin(); it != m_slRxGrants.end();)
+     {
+-        auto expectedTbInfo = m_slRxGrants.front();
+-        if (expectedTbInfo.sfn == s)
++        if (it->sfn.Normalize() > s.Normalize())
+         {
+-            m_slRxGrants.pop_front();
+-            m_spectrumPhy->AddSlExpectedTb(expectedTbInfo.rnti,
+-                                           expectedTbInfo.dstId,
+-                                           expectedTbInfo.tbSize,
+-                                           expectedTbInfo.mcs,
+-                                           expectedTbInfo.rbBitmap,
+-                                           expectedTbInfo.symStart,
+-                                           expectedTbInfo.numSym,
+-                                           expectedTbInfo.sfn);
++            ++it;
++            continue;
+         }
++        if (it->sfn == s && destinations.count(it->dstId))
++            m_spectrumPhy->AddSlExpectedTb(it->rnti, it->dstId, it->tbSize, it->mcs,
++                                           it->rbBitmap, it->symStart, it->numSym, it->sfn,
++                                           it->birsrOriginSlot);
++        it = m_slRxGrants.erase(it);
+     }
+ }
+ 
+diff --git a/model/nr-ue-phy.h b/model/nr-ue-phy.h
+index 8d21692..cf4f8c4 100644
+--- a/model/nr-ue-phy.h
++++ b/model/nr-ue-phy.h
+@@ -373,6 +373,7 @@ class NrUePhy : public NrPhy
+     void SetCam(const Ptr<NrChAccessManager>& cam);
+ 
+     const SfnSf& GetCurrentSfnSf() const override;
++    bool IsSlRxDestination(uint32_t dst) const;
+ 
+     // From nr phy. Not used in the UE
+     BeamId GetBeamId(uint16_t rnti) const override;
+@@ -1022,6 +1023,7 @@ class NrUePhy : public NrPhy
+         uint8_t symStart{0};       //!< Sym start
+         uint8_t numSym{0};         //!< Num sym
+         SfnSf sfn;                 //!< SFN
++        uint64_t birsrOriginSlot{0};
+     };
+ 
+     /**
+@@ -1124,7 +1126,7 @@ class NrUePhy : public NrPhy
+      */
+     void SaveFutureSlRxGrants(const NrSlSciF1aHeader& sciF1a,
+                               const NrSlMacPduTag& tag,
+-                              const uint16_t sbChSize);
++                              const uint16_t sbChSize, uint64_t origin);
+     /**
+      * \brief Send Sidelink expected TB info to NrSpectrumPhy
+      * \param s The SfnSf
