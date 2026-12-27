@@ -40,8 +40,6 @@ BiRSR-NR-V2X-Mode2/
 │   ├── verify_math_checks.cpp  # Standalone C++17 unit test against birsr-iotj-{proto,kernel}.h (Prop. 1, Prop. 2, Cor. 1)
 │   └── kernel_sensitivity_offline.py # Offline kernel/score analytical sensitivity check (zero network simulation)
 ├── figures/                    # Generated publication vector PDFs and inspection PNGs
-├── manuscript/                 # IEEE IoTJ manuscript (paper.tex, references.bib, IEEEtran.cls, BiRSR_IEEE_IoTJ_Final.pdf)
-├── supplement/                 # Technical Supplement (supplement.tex, IEEEtran.cls, BiRSR_IEEE_IoTJ_Supplement.pdf)
 ├── docs/                       # Provenance, Math Verification, Reviewer Resolution, Claim-Evidence, Editorial & Readiness reports
 ├── CITATION.cff
 ├── LICENSE                     # GPL-2.0-only (matching ns-3 & 5G-LENA; see third-party notices)
