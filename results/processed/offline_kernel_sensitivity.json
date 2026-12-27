@@ -1,0 +1,284 @@
+{
+  "scope": "Exact analytical kernel/score sensitivity matching birsr-iotj-kernel.h (zero network simulation)",
+  "baseline_3node_exact_cpp_match": {
+    "D": 0.37328244,
+    "J_term": 0.07108052,
+    "J_vf": 0.7116683,
+    "J_full": 0.7116683,
+    "margin": 0.33838586,
+    "choose_relay": true
+  },
+  "q_cap_sweep": [
+    {
+      "q_cap": 0.8,
+      "D": 0.33934767,
+      "J_term": 0.05874423,
+      "J_vf": 0.55727904,
+      "J_full": 0.55727904,
+      "margin": 0.21793136,
+      "choose_relay": true
+    },
+    {
+      "q_cap": 0.84,
+      "D": 0.35631506,
+      "J_term": 0.06476552,
+      "J_vf": 0.63159689,
+      "J_full": 0.63159689,
+      "margin": 0.27528184,
+      "choose_relay": true
+    },
+    {
+      "q_cap": 0.88,
+      "D": 0.37328244,
+      "J_term": 0.07108052,
+      "J_vf": 0.7116683,
+      "J_full": 0.7116683,
+      "margin": 0.33838586,
+      "choose_relay": true
+    },
+    {
+      "q_cap": 0.9,
+      "D": 0.38176613,
+      "J_term": 0.07434817,
+      "J_vf": 0.75390966,
+      "J_full": 0.75390966,
+      "margin": 0.37214353,
+      "choose_relay": true
+    }
+  ],
+  "gamma0_sweep_db": [
+    {
+      "gamma0_db": 7.5,
+      "D": 0.48580701,
+      "J_term": 0.11701341,
+      "J_vf": 0.71777559,
+      "J_full": 0.71777559,
+      "margin": 0.23196858,
+      "choose_relay": true
+    },
+    {
+      "gamma0_db": 8.5,
+      "D": 0.41832095,
+      "J_term": 0.08605028,
+      "J_vf": 0.71487519,
+      "J_full": 0.71487519,
+      "margin": 0.29655425,
+      "choose_relay": true
+    },
+    {
+      "gamma0_db": 9.15,
+      "D": 0.37328244,
+      "J_term": 0.07108052,
+      "J_vf": 0.7116683,
+      "J_full": 0.7116683,
+      "margin": 0.33838586,
+      "choose_relay": true
+    },
+    {
+      "gamma0_db": 10.0,
+      "D": 0.31547329,
+      "J_term": 0.05666434,
+      "J_vf": 0.70502545,
+      "J_full": 0.70502545,
+      "margin": 0.38955216,
+      "choose_relay": true
+    },
+    {
+      "gamma0_db": 11.0,
+      "D": 0.25240397,
+      "J_term": 0.04558864,
+      "J_vf": 0.69191409,
+      "J_full": 0.69191409,
+      "margin": 0.43951012,
+      "choose_relay": true
+    }
+  ],
+  "rx_age_sweep_ms": [
+    {
+      "rx_age_ms": 0.0,
+      "D": 0.37515571,
+      "J_term": 0.06716146,
+      "J_vf": 0.71171468,
+      "J_full": 0.71171468,
+      "margin": 0.33655896,
+      "choose_relay": true
+    },
+    {
+      "rx_age_ms": 100.0,
+      "D": 0.35782799,
+      "J_term": 0.11954411,
+      "J_vf": 0.71116532,
+      "J_full": 0.71116532,
+      "margin": 0.35333734,
+      "choose_relay": true
+    },
+    {
+      "rx_age_ms": 300.0,
+      "D": 0.33140801,
+      "J_term": 0.26406497,
+      "J_vf": 0.70967931,
+      "J_full": 0.70967931,
+      "margin": 0.3782713,
+      "choose_relay": true
+    },
+    {
+      "rx_age_ms": 600.0,
+      "D": 0.30670095,
+      "J_term": 0.43044012,
+      "J_vf": 0.70735495,
+      "J_full": 0.70735495,
+      "margin": 0.400654,
+      "choose_relay": true
+    },
+    {
+      "rx_age_ms": 1000.0,
+      "D": 0.28997621,
+      "J_term": 0.53384029,
+      "J_vf": 0.7051528,
+      "J_full": 0.7051528,
+      "margin": 0.41517659,
+      "choose_relay": true
+    }
+  ],
+  "relay_queue_sweep_bytes": [
+    {
+      "relay_q_bytes": 0.0,
+      "D": 0.37328244,
+      "J_term": 0.07108052,
+      "J_vf": 0.7116683,
+      "J_full": 0.7116683,
+      "margin": 0.33838586,
+      "choose_relay": true
+    },
+    {
+      "relay_q_bytes": 480.0,
+      "D": 0.37328244,
+      "J_term": 0.07108052,
+      "J_vf": 0.7116683,
+      "J_full": 0.7116683,
+      "margin": 0.33838586,
+      "choose_relay": true
+    },
+    {
+      "relay_q_bytes": 1920.0,
+      "D": 0.37328244,
+      "J_term": 0.05555519,
+      "J_vf": 0.55622098,
+      "J_full": 0.55622098,
+      "margin": 0.18293854,
+      "choose_relay": true
+    },
+    {
+      "relay_q_bytes": 4800.0,
+      "D": 0.37328244,
+      "J_term": 0.00826966,
+      "J_vf": 0.15056792,
+      "J_full": 0.15056792,
+      "margin": -0.22271452,
+      "choose_relay": false
+    },
+    {
+      "relay_q_bytes": 9600.0,
+      "D": 0.37328244,
+      "J_term": 0,
+      "J_vf": 0.0,
+      "J_full": 0,
+      "margin": -0.37328244,
+      "choose_relay": false
+    }
+  ],
+  "relay_ra_sweep": [
+    {
+      "relay_ra_frac": 0.2,
+      "D": 0.37328244,
+      "J_term": 0.05641551,
+      "J_vf": 0.56484009,
+      "J_full": 0.56484009,
+      "margin": 0.19155765,
+      "choose_relay": true
+    },
+    {
+      "relay_ra_frac": 0.35,
+      "D": 0.37328244,
+      "J_term": 0.06290883,
+      "J_vf": 0.62985214,
+      "J_full": 0.62985214,
+      "margin": 0.2565697,
+      "choose_relay": true
+    },
+    {
+      "relay_ra_frac": 0.55,
+      "D": 0.37328244,
+      "J_term": 0.07108052,
+      "J_vf": 0.7116683,
+      "J_full": 0.7116683,
+      "margin": 0.33838586,
+      "choose_relay": true
+    },
+    {
+      "relay_ra_frac": 0.8,
+      "D": 0.37328244,
+      "J_term": 0.07108052,
+      "J_vf": 0.7116683,
+      "J_full": 0.7116683,
+      "margin": 0.33838586,
+      "choose_relay": true
+    },
+    {
+      "relay_ra_frac": 0.95,
+      "D": 0.37328244,
+      "J_term": 0.07108052,
+      "J_vf": 0.7116683,
+      "J_full": 0.7116683,
+      "margin": 0.33838586,
+      "choose_relay": true
+    }
+  ],
+  "budget_sweep_ms": [
+    {
+      "budget_ms": 10.0,
+      "D": 0.25145848,
+      "J_term": 0.02223266,
+      "J_vf": 0.55318984,
+      "J_full": 0.55318984,
+      "margin": 0.30173136,
+      "choose_relay": true
+    },
+    {
+      "budget_ms": 20.0,
+      "D": 0.37328244,
+      "J_term": 0.06612483,
+      "J_vf": 0.70430063,
+      "J_full": 0.70430063,
+      "margin": 0.33101819,
+      "choose_relay": true
+    },
+    {
+      "budget_ms": 35.0,
+      "D": 0.37328244,
+      "J_term": 0.07107755,
+      "J_vf": 0.71164834,
+      "J_full": 0.71164834,
+      "margin": 0.3383659,
+      "choose_relay": true
+    },
+    {
+      "budget_ms": 50.0,
+      "D": 0.37328244,
+      "J_term": 0.07108052,
+      "J_vf": 0.7116683,
+      "J_full": 0.7116683,
+      "margin": 0.33838586,
+      "choose_relay": true
+    },
+    {
+      "budget_ms": 100.0,
+      "D": 0.37328244,
+      "J_term": 0.07108052,
+      "J_vf": 0.7116683,
+      "J_full": 0.7116683,
+      "margin": 0.33838586,
+      "choose_relay": true
+    }
+  ]
+}
