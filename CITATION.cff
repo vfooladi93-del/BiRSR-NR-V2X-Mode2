@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use this code, simulation artifacts, or dataset, please cite the accompanying manuscript."
-title: "Bi-RSR: Receiver-Informed Cross-Layer Routing for Deadline-Constrained Multihop NR-V2X Mode 2"
+title: "Bi-RSR: Bidirectional Reception-State Routing for Deadline-Constrained Multihop 5G NR-V2X Mode 2 Communications"
 type: software
 authors:
   - family-names: Fooladi
