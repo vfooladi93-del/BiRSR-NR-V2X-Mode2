@@ -17,7 +17,6 @@ This repository packages:
 2. The **exact upstream diffs** (`patches/ns3-lte-rlc-um.patch`, `patches/5glena-nr-sl-mode2.patch`) covering the 15 modified files shared identically across all evaluated methods on `ns-3.42` + `5G-LENA`.
 3. All **12 SUMO mobility and traffic realization pairs** (`U1–U6`, `H1–H6`) and **all 192 original raw JSON outputs** with SHA-256 integrity digests.
 4. Portable **statistical analysis, integrity verification, figure regeneration, and C++/Python mathematical unit-test scripts**.
-5. Compilable **LaTeX sources and PDFs** for both the IEEE IoTJ manuscript and its Technical Supplement, plus full provenance and audit reports in `docs/`.
 
 ---
 
@@ -111,6 +110,5 @@ In strict accordance with our non-rerun evaluation freeze on the 192 archived si
 - Clean compilation (`-std=c++17 -O2 -Wall -Wextra`, 0 warnings) and execution of `tests/verify_math_checks.cpp` directly against `src/birsr/examples/birsr-iotj-{proto,kernel}.h` (wire serialization checks, exact Proposition 1 & 3-node checks, and 1,000-trial Proposition 2 / Corollary 1 verification).
 - Offline kernel sensitivity verification (`tests/kernel_sensitivity_offline.py`).
 - Dry-run orchestration validation (`scripts/run_campaign.py`, verifying 192/192 job definitions, 0 missing scenario inputs, and 192/192 matched raw outputs).
-- Clean LaTeX compilation of both `manuscript/paper.tex` and `supplement/supplement.tex` with MiKTeX (`pdflatex` + `bibtex`).
 
 **Not executed in this packaging pass:** A fresh clean-room rebuild of `ns-3.42`/`5G-LENA` and a live re-execution of the 192 network simulations were intentionally not performed so as to preserve the exact original 192-run archive untouched.
