@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# C++ / ns-3 build artifacts
+build/
+cmake-build-*/
+*.o
+*.so
+*.a
+/tmp/
+
+# LaTeX intermediate files
+*.aux
+*.log
+*.out
+*.toc
+*.lof
+*.lot
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.blg
+*.nav
+*.snm
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

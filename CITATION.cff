@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use this code, simulation artifacts, or dataset, please cite the accompanying manuscript."
+title: "Bi-RSR: Receiver-Informed Cross-Layer Routing for Deadline-Constrained Multihop NR-V2X Mode 2"
+type: software
+authors:
+  - family-names: Fooladi
+    given-names: Vahid
+    orcid: "https://orcid.org/0009-0005-5597-0041"
+    affiliation: "Department of Electrical and Computer Engineering, Tarbiat Modares University, Tehran 14116, Iran"
+    email: "v.fooladi@modares.ac.ir"
+version: "1.0.0"
+date-released: "2026-12-27"
+license: "GPL-2.0-only"
+repository-code: "https://github.com/vfooladi93-del/BiRSR-NR-V2X-Mode2"
+keywords:
+  - NR-V2X
+  - Mode 2 sidelink
+  - multihop routing
+  - cross-layer forwarding
+  - deadline-constrained reliability
+  - ns-3
+  - 5G-LENA
