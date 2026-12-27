@@ -2,7 +2,7 @@
 
 Reproducibility archive, source code, statistical analysis pipeline, mathematical verification suite, and manuscript sources for:
 
-> **Bi-RSR: Receiver-Informed Cross-Layer Routing for Deadline-Constrained Multihop NR-V2X Mode 2**
+> **Bi-RSR: Bidirectional Reception-State Routing for Deadline-Constrained Multihop 5G NR-V2X Mode 2 Communications**
 > Vahid Fooladi, Department of Electrical and Computer Engineering, Tarbiat Modares University, Tehran 14116, Iran (`v.fooladi@modares.ac.ir`, ORCID: `0009-0005-5597-0041`)
 > Repository URL: https://github.com/vfooladi93-del/BiRSR-NR-V2X-Mode2 
 
